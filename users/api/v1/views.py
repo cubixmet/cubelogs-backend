@@ -606,8 +606,22 @@ class PasswordResetConfirmView(APIView):
                 if parts[1] != current_fp:
                     return Response({'error': 'Password reset link has already been used or is invalid.'}, status=status.HTTP_400_BAD_REQUEST)
 
+            from django.contrib.auth.password_validation import validate_password
+            from django.core.exceptions import ValidationError
+            try:
+                validate_password(password, user=employee)
+            except ValidationError as exc:
+                return Response({'error': list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+
             employee.set_password(password)
             employee.save()
+
+            try:
+                from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
+                for outstanding in OutstandingToken.objects.filter(user=employee):
+                    BlacklistedToken.objects.get_or_create(token=outstanding)
+            except Exception:
+                logger.debug("Password reset did not blacklist outstanding refresh tokens", exc_info=True)
 
             AuditLog.objects.create(
                 employee=employee,
@@ -1112,7 +1126,8 @@ class PermissionsConfigView(APIView):
 
 @check_mode
 def backoffice_view(request):
-    if not request.user.is_authenticated or not getattr(request.user, 'isSuperAdmin', False):
+    from core.permissions import is_platform_operator
+    if not is_platform_operator(request.user):
         return redirect('/backoffice/login/?next=/')
 
     user_perms = getattr(request.user, 'permissions', [])
@@ -1121,7 +1136,7 @@ def backoffice_view(request):
 
     all_backoffice_perms = ['packages', 'companies', 'subscribers', 'payments', 'leads', 'cms', 'faqs', 'testimonials', 'coupons', 'staff', 'audit_logs', 'billing_settings']
     has_any_backoffice_perm = any(p in user_perms for p in all_backoffice_perms)
-    if not has_any_backoffice_perm or request.user.is_superuser or request.user.organization is not None:
+    if request.user.is_superuser or not has_any_backoffice_perm:
         user_perms = all_backoffice_perms
 
     context = {
@@ -1131,7 +1146,9 @@ def backoffice_view(request):
 
 
 def backoffice_login_view(request):
-    if request.user.is_authenticated and getattr(request.user, 'isSuperAdmin', False):
+    from core.permissions import is_platform_operator
+    from django.utils.http import url_has_allowed_host_and_scheme
+    if is_platform_operator(request.user):
         return redirect('/')
 
     error = None
@@ -1147,7 +1164,7 @@ def backoffice_login_view(request):
 
         user = authenticate(request, username=email, password=password)
         if user is not None:
-            if getattr(user, 'isSuperAdmin', False):
+            if is_platform_operator(user):
                 login(request, user)
 
                 AuditLog.objects.create(
@@ -1157,7 +1174,13 @@ def backoffice_login_view(request):
                     details="User logged in to Backoffice Console."
                 )
 
-                next_url = request.GET.get('next', '/')
+                next_url = request.GET.get('next', '/') or '/'
+                if not url_has_allowed_host_and_scheme(
+                    next_url,
+                    allowed_hosts={request.get_host()},
+                    require_https=request.is_secure(),
+                ):
+                    next_url = '/'
                 return redirect(next_url)
             else:
                 error = "Access denied. Only system operators are authorized to access the Backoffice Console."
@@ -1174,7 +1197,7 @@ def backoffice_logout_view(request):
 
 class CustomTokenRefreshView(TokenRefreshView):
     serializer_class = CustomTokenRefreshSerializer
-    throttle_classes = []
+    throttle_classes = [AuthRateThrottle]
 
 
 class LogoutView(APIView):

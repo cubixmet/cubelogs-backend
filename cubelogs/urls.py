@@ -34,9 +34,26 @@ def custom_admin_login(request, extra_context=None):
     return admin.site.login(request, extra_context)
 
 from django.core.exceptions import PermissionDenied
+from django.http import JsonResponse
+from django.db import connection
 
 def secure_media_block_view(request, path):
     raise PermissionDenied("Direct access to project attachments is forbidden.")
+
+def public_media_view(request, path):
+    """Only marketing CMS uploads are world-readable. Everything else stays private."""
+    normalized = (path or '').replace('\\', '/').lstrip('/')
+    if normalized.startswith('cms/') and '..' not in normalized.split('/'):
+        return serve(request, normalized, document_root=settings.MEDIA_ROOT)
+    raise PermissionDenied("Direct access to this file is forbidden.")
+
+def health_view(request):
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT 1')
+        return JsonResponse({'status': 'ok', 'database': 'ok'})
+    except Exception:
+        return JsonResponse({'status': 'degraded', 'database': 'error'}, status=503)
 
 urlpatterns = [
     path('admin/login/', custom_admin_login),
@@ -50,6 +67,8 @@ urlpatterns = [
     path('backoffice/razorpay-webhook/', razorpay_webhook, name='razorpay-webhook'),
     path('backoffice/stripe-webhook/', stripe_webhook, name='stripe-webhook'),
     path('webhook/', razorpay_webhook, name='razorpay-webhook-root'),
+    path('api/health/', health_view, name='health'),
+    path('api/v1/health/', health_view, name='health-v1'),
     # ----------------------------------------------------------------------------
     # Canonical API v1 & Backward-Compatible Legacy /api/ Routing
     # ----------------------------------------------------------------------------
@@ -72,7 +91,7 @@ urlpatterns = [
         path('storage/', include('storage_billing.api.v1.urls')),
     ])),
     re_path(r'^media/project_attachments/(?P<path>.*)$', secure_media_block_view),
-    re_path(r'^media/(?P<path>.*)$', serve, {'document_root': settings.MEDIA_ROOT}),
+    re_path(r'^media/(?P<path>.*)$', public_media_view),
     re_path(r'^static/(?P<path>.*)$', serve, {'document_root': settings.STATIC_ROOT}),
 ]
 

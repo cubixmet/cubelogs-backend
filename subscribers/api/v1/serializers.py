@@ -230,6 +230,9 @@ class WalletSerializer(serializers.ModelSerializer):
             'razorpay_customer_id', 'stripe_customer_id', 'transactions', 'createdAt', 'updatedAt',
             'attendance_module_price', 'tasks_module_price'
         ]
+        read_only_fields = [
+            'employee', 'balance', 'razorpay_customer_id', 'stripe_customer_id', 'createdAt', 'updatedAt',
+        ]
 
     def get_employee_name(self, obj):
         return f"{obj.employee.first_name} {obj.employee.last_name}".strip() or obj.employee.email

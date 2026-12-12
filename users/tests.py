@@ -2056,6 +2056,7 @@ class BillingPhaseGTest(APITestCase):
         }, format='json')
         self.assertEqual(res_post.status_code, 403)
 
+        from subscribers.models import GlobalBillingSettings
         # Ensure no GlobalBillingSettings values were altered
         g_settings = GlobalBillingSettings.get_settings()
         self.assertNotEqual(g_settings.employee_seat_price, Decimal('1.00'))
@@ -2088,6 +2089,7 @@ class BillingPhaseGTest(APITestCase):
         }, format='json')
         self.assertEqual(res_post.status_code, 200)
 
+        from subscribers.models import GlobalBillingSettings
         g_settings = GlobalBillingSettings.get_settings()
         self.assertEqual(g_settings.employee_seat_price, Decimal('55.00'))
 
@@ -2145,6 +2147,7 @@ class BillingPhaseGTest(APITestCase):
         6. Verify tenant isolation: tenant admin cannot alter employee_seat_price,
         module pricing, storage pricing, or any other global configuration value.
         """
+        from subscribers.models import GlobalBillingSettings
         g_before = GlobalBillingSettings.get_settings()
         original_seat = g_before.employee_seat_price
         original_rent = g_before.monthly_data_rent

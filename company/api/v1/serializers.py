@@ -52,6 +52,38 @@ class TestimonialSerializer(serializers.ModelSerializer):
 # ==============================================================================
 
 
+class PublicLeadSerializer(serializers.ModelSerializer):
+    """Fields a public website visitor is allowed to submit. Internal workflow fields are forced."""
+
+    class Meta:
+        model = Lead
+        fields = ['id', 'name', 'email', 'phone', 'companyName', 'message']
+        read_only_fields = ['id']
+        extra_kwargs = {
+            'name': {'required': False, 'allow_null': True, 'allow_blank': True},
+            'companyName': {'required': False, 'allow_null': True, 'allow_blank': True},
+            'message': {'required': False, 'allow_null': True, 'allow_blank': True},
+            'phone': {'required': False, 'allow_null': True, 'allow_blank': True},
+        }
+
+    def validate(self, attrs):
+        name = attrs.get('name')
+        if name is not None and not str(name).strip():
+            raise serializers.ValidationError({'name': ['This field may not be blank.']})
+        email = (attrs.get('email') or '').strip()
+        if not email:
+            raise serializers.ValidationError({'email': ['This field is required.']})
+        attrs['email'] = email
+        return attrs
+
+    def create(self, validated_data):
+        validated_data['status'] = 'New'
+        validated_data['is_read'] = False
+        validated_data['assigned_staff'] = None
+        validated_data['read_by'] = None
+        return super().create(validated_data)
+
+
 class LeadSerializer(serializers.ModelSerializer):
     assigned_staff_name = serializers.SerializerMethodField()
     read_by_name = serializers.SerializerMethodField()

@@ -227,6 +227,32 @@ class EmployeeSerializer(serializers.ModelSerializer):
             from django.utils import timezone
             attrs['last_working_date'] = timezone.now().date()
 
+        request = self.context.get('request')
+        request_user = request.user if request and getattr(request, 'user', None) and request.user.is_authenticated else None
+        if self.instance and request_user:
+            from core.permissions import is_platform_operator
+            if not is_platform_operator(request_user):
+                incoming_org = attrs.get('organization', serializers.empty)
+                if incoming_org is not serializers.empty:
+                    incoming_id = getattr(incoming_org, 'pk', incoming_org)
+                    if incoming_id in (None, ''):
+                        raise serializers.ValidationError({'organization': 'You cannot detach an employee from their company.'})
+                    try:
+                        incoming_id = int(incoming_id)
+                    except (TypeError, ValueError):
+                        raise serializers.ValidationError({'organization': 'Invalid organization.'})
+                    if incoming_id != self.instance.organization_id:
+                        raise serializers.ValidationError({'organization': 'You cannot move an employee to another company.'})
+                    attrs.pop('organization', None)
+                password = attrs.get('password')
+                if password:
+                    from django.contrib.auth.password_validation import validate_password
+                    from django.core.exceptions import ValidationError as DjangoValidationError
+                    try:
+                        validate_password(password, user=self.instance)
+                    except DjangoValidationError as exc:
+                        raise serializers.ValidationError({'password': list(exc.messages)})
+
         # Classification & Tenant Security Checks on creation
         if not self.instance:
             email = attrs.get('email', '')
@@ -320,16 +346,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
         from core.models import OrgSettings
         from django.utils import timezone
         
-        target_email = obj.email
-        if not obj.isSuperAdmin:
-            domain = obj.email.split('@')[-1] if '@' in obj.email else ''
-            superadmin = Employee.objects.filter(isSuperAdmin=True, email__endswith='@' + domain).first()
-            if not superadmin:
-                superadmin = Employee.objects.filter(isSuperAdmin=True).first()
-            if superadmin:
-                target_email = superadmin.email
-                
-        sub = SubscriberAccount.objects.filter(email=target_email, isActive=True).first()
+        sub = SubscriberAccount.objects.filter(email__iexact=obj.email, isActive=True).first()
         
         packageName = "Free Package"
         expiresAt = None
@@ -344,18 +361,14 @@ class EmployeeSerializer(serializers.ModelSerializer):
         features = pkg.features if pkg else []
         employeeLimit = pkg.employeeLimit if pkg else 5
         
-        days_remaining = 12
+        days_remaining = 0
         subscription_expires_at = None
         access_locked_date = None
 
         if expiresAt:
             delta = expiresAt - timezone.now()
             days_remaining = max(0, delta.days)
-        else:
-            settings_obj = OrgSettings.objects.filter(id=1).first()
-            if settings_obj:
-                days_remaining = settings_obj.subscriptionDays
-                
+
         is_attendance_enabled = False
         is_project_enabled = False
         max_employees_allowed = 10
@@ -403,22 +416,8 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 days_in_month = cal_mod.monthrange(now_local.year, now_local.month)[1]
                 days_remaining = max(1, days_in_month - now_local.day)
         else:
-            settings_obj = OrgSettings.objects.filter(id=1).first()
-            if settings_obj:
-                is_attendance_enabled = settings_obj.is_attendance_enabled
-                is_project_enabled = settings_obj.is_project_enabled
-                max_employees_allowed = settings_obj.max_employees_allowed
-                if settings_obj.subscriptionExpiresAt:
-                    subscription_expires_at = settings_obj.subscriptionExpiresAt
-                    delta = settings_obj.subscriptionExpiresAt - timezone.now()
-                    seconds_remaining = max(0, int(delta.total_seconds()))
-                    days_remaining = max(0, delta.days)
-                    if delta.total_seconds() <= 0:
-                        is_expired = True
-                    if 0 < seconds_remaining <= 300:
-                        warning_active = True
-                else:
-                    days_remaining = settings_obj.subscriptionDays
+            max_employees_allowed = 0
+            days_remaining = 0
                 
         return {
             'packageName': packageName,

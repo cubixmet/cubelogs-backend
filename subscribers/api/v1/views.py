@@ -32,7 +32,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django_filters.rest_framework import DjangoFilterBackend
-from core.permissions import HasRequiredPermission, IsSuperAdminUser, IsPlatformBillingAdmin
+from core.permissions import HasRequiredPermission, IsPlatformOperator, IsPlatformBillingAdmin, is_platform_operator
 from core.mixins import FilterMixinNew
 from subscribers.models import (
     SubscriptionPackage, SubscriberAccount, Wallet, WalletTransaction,
@@ -68,7 +68,7 @@ class SubscriptionPackageViewSet(FilterMixinNew, viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [permissions.AllowAny()]
-        return [IsSuperAdminUser()]
+        return [IsPlatformOperator()]
 
     def create(self, request, *args, **kwargs):
         name = request.data.get('name')
@@ -98,7 +98,7 @@ class SubscriptionPackageViewSet(FilterMixinNew, viewsets.ModelViewSet):
 class SubscriberAccountViewSet(FilterMixinNew, viewsets.ModelViewSet):
     queryset = SubscriberAccount.objects.all().order_by('-updated_at')
     serializer_class = SubscriberAccountSerializer
-    permission_classes = [IsSuperAdminUser]
+    permission_classes = [IsPlatformOperator]
     filter_backends = [DjangoFilterBackend]
     filterset_class = SubscriberAccountFilter
 
@@ -550,7 +550,7 @@ class BackofficeRegisterCompanyView(APIView):
 
     def post(self, request):
         user = request.user
-        if not getattr(user, 'isSuperAdmin', False):
+        if not is_platform_operator(user):
             return Response({'error': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         company_name = request.data.get('companyName')
@@ -723,8 +723,12 @@ The CubeLogs Team
                         user_data['permissions'].append('projects:view')
 
             return Response({'message': 'Company successfully registered.', 'user': user_data}, status=status.HTTP_201_CREATED)
-        except Exception as e:
-            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception:
+            logger.exception("Company registration failed")
+            return Response(
+                {'error': 'Company registration failed. Please try again or contact support.'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 
 @csrf_exempt
@@ -894,16 +898,40 @@ class WalletViewSet(viewsets.ModelViewSet):
         if self.action in ['current_wallet']:
             return [permissions.IsAuthenticated()]
         if self.action in ['bulk_adjust']:
-            return [permissions.IsAuthenticated(), IsSuperAdminUser()]
+            return [permissions.IsAuthenticated(), IsPlatformOperator()]
         self.required_permission = 'settings:billing'
         return [permissions.IsAuthenticated(), HasRequiredPermission()]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = super().get_queryset().select_related('employee', 'organization').prefetch_related('transactions')
         user = self.request.user
-        if user.is_authenticated and user.organization:
-            qs = qs.filter(organization=user.organization)
-        return qs
+        if is_platform_operator(user):
+            return qs
+        active_org = getattr(self.request, 'active_organization', None)
+        if not active_org:
+            return qs.none()
+        from users.models import OrganizationMembership
+        is_member = OrganizationMembership.objects.filter(
+            user=user,
+            organization=active_org,
+            is_active_in_org=True,
+            is_deleted=False,
+        ).exists()
+        if not is_member and getattr(user, 'organization_id', None) != active_org.id:
+            return qs.none()
+        return qs.filter(organization=active_org)
+
+    def create(self, request, *args, **kwargs):
+        return Response({'detail': 'Wallets cannot be created through this endpoint.'}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def update(self, request, *args, **kwargs):
+        return Response({'detail': 'Wallet balances cannot be edited directly.'}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def partial_update(self, request, *args, **kwargs):
+        return Response({'detail': 'Wallet balances cannot be edited directly.'}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def destroy(self, request, *args, **kwargs):
+        return Response({'detail': 'Wallets cannot be deleted through this endpoint.'}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
     @action(detail=False, methods=['get'], url_path='current')
     def current_wallet(self, request):
@@ -1214,7 +1242,7 @@ class WalletViewSet(viewsets.ModelViewSet):
 # BackofficePaymentListView: View managing list of payments for administrative operators.
 # --------------------------------------------------------------------------------
 class BackofficePaymentListView(APIView):
-    permission_classes = [IsSuperAdminUser]
+    permission_classes = [IsPlatformOperator]
 
     def get(self, request):
         transactions = WalletTransaction.objects.all().order_by('-created_at')
@@ -1226,7 +1254,7 @@ class BackofficePaymentListView(APIView):
 class CouponViewSet(FilterMixinNew, viewsets.ModelViewSet):
     queryset = Coupon.objects.all().order_by('-created_at')
     serializer_class = CouponSerializer
-    permission_classes = [IsSuperAdminUser]
+    permission_classes = [IsPlatformOperator]
     filter_backends = [DjangoFilterBackend]
     filterset_class = CouponFilter
 
@@ -1235,7 +1263,7 @@ class CouponViewSet(FilterMixinNew, viewsets.ModelViewSet):
 class BackofficeCouponViewSet(FilterMixinNew, viewsets.ModelViewSet):
     queryset = BackofficeCoupon.objects.all().order_by('-created_at')
     serializer_class = BackofficeCouponSerializer
-    permission_classes = [IsSuperAdminUser]
+    permission_classes = [IsPlatformOperator]
     filter_backends = [DjangoFilterBackend]
     filterset_class = BackofficeCouponFilter
 
@@ -1254,7 +1282,7 @@ class BackofficeOrganizationListView(APIView):
 
     def get(self, request):
         user = request.user
-        if not (getattr(user, 'isSuperAdmin', False) or getattr(user, 'is_superuser', False)):
+        if not is_platform_operator(user):
             return Response({'error': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         from users.models import OrganizationMembership, Employee
@@ -1438,7 +1466,7 @@ class BackofficeOrganizationDetailView(APIView):
 
     def get(self, request, pk):
         user = request.user
-        if not (getattr(user, 'isSuperAdmin', False) or getattr(user, 'is_superuser', False)):
+        if not is_platform_operator(user):
             return Response({'error': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         from users.models import OrganizationMembership, Employee
@@ -1510,7 +1538,7 @@ class BackofficeOrganizationDetailView(APIView):
 
     def delete(self, request, pk):
         user = request.user
-        if not (getattr(user, 'isSuperAdmin', False) or getattr(user, 'is_superuser', False)):
+        if not is_platform_operator(user):
             return Response({'error': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         from django.db import transaction
@@ -1525,8 +1553,8 @@ class BackofficeOrganizationDetailView(APIView):
                 purge_organization_cascade(org)
             return Response({'success': True, 'message': f'Company "{org_name}" has been permanently removed.'}, status=status.HTTP_200_OK)
         except Exception as err:
-            logger.exception(f"Failed to delete organization {pk}: {err}")
-            return Response({'error': f'Failed to delete company: {str(err)}'}, status=status.HTTP_400_BAD_REQUEST)
+            logger.exception("Failed to delete organization %s", pk)
+            return Response({'error': 'Failed to delete company.'}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class BackofficeOrganizationMemberRemoveView(APIView):
@@ -1534,7 +1562,7 @@ class BackofficeOrganizationMemberRemoveView(APIView):
 
     def delete(self, request, org_id, membership_id):
         user = request.user
-        if not (getattr(user, 'isSuperAdmin', False) or getattr(user, 'is_superuser', False)):
+        if not is_platform_operator(user):
             return Response({'error': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         from users.models import OrganizationMembership, Employee
@@ -1561,7 +1589,7 @@ class BackofficeOrganizationMemberRemoveView(APIView):
 # BackofficeStorageOrganizationListView: Read-only platform oversight of tenant storage usage
 # --------------------------------------------------------------------------------
 class BackofficeStorageOrganizationListView(APIView):
-    permission_classes = [IsSuperAdminUser]
+    permission_classes = [IsPlatformOperator]
     pagination_class = StandardResultsSetPagination
 
     def get(self, request):
@@ -1638,7 +1666,7 @@ class GlobalBillingSettingsViewSet(viewsets.ViewSet):
 # BackofficeEmailLogListView: API enabling administration backoffice to view email logs, queues and resend status.
 # --------------------------------------------------------------------------------
 class BackofficeEmailLogListView(APIView):
-    permission_classes = [IsSuperAdminUser]
+    permission_classes = [IsPlatformOperator]
 
     def get(self, request):
         from core.models import EmailLog
@@ -1660,7 +1688,7 @@ class BackofficeEmailLogListView(APIView):
 
 
 class BackofficeEmailLogResendView(APIView):
-    permission_classes = [IsSuperAdminUser]
+    permission_classes = [IsPlatformOperator]
 
     def post(self, request, pk):
         from core.models import EmailLog

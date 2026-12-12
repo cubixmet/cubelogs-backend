@@ -35,7 +35,8 @@ from company.filters import (
 
 
 
-from core.permissions import IsSuperAdminUser
+from core.permissions import IsPlatformOperator, is_platform_operator
+from core.throttling import PublicWriteThrottle
 from company.permissions import CanViewPackagesOrSuperAdmin
 
 
@@ -55,7 +56,7 @@ class CMSContentViewSet(FilterMixinNew, viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [permissions.AllowAny()]
-        return [IsSuperAdminUser()]
+        return [IsPlatformOperator()]
 
     @action(detail=False, methods=['post'], url_path='upload-video')
     def upload_video(self, request):
@@ -108,7 +109,7 @@ class LMSModuleViewSet(FilterMixinNew, viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [permissions.AllowAny()]
-        return [IsSuperAdminUser()]
+        return [IsPlatformOperator()]
 
 
 # PromoVideoSectionViewSet: ViewSet managing promotional video sections and active statuses.
@@ -126,7 +127,7 @@ class PromoVideoSectionViewSet(FilterMixinNew, viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [permissions.AllowAny()]
-        return [permissions.IsAuthenticated()]
+        return [IsPlatformOperator()]
 
 
 # TestimonialViewSet: ViewSet managing testimonials, stars ratings, and approval actions.
@@ -135,9 +136,8 @@ class TestimonialViewSet(FilterMixinNew, viewsets.ModelViewSet):
     filterset_class = TestimonialFilter
 
     def get_queryset(self):
-        if self.request.user.is_authenticated:
+        if is_platform_operator(getattr(self.request, 'user', None)):
             return Testimonial.objects.all().order_by('-created_at')
-
         return Testimonial.objects.filter(is_approved=True).order_by('-created_at')
 
     def get_serializer_class(self):
@@ -146,7 +146,19 @@ class TestimonialViewSet(FilterMixinNew, viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve', 'create']:
             return [permissions.AllowAny()]
-        return [IsSuperAdminUser()]
+        return [IsPlatformOperator()]
+
+    def get_throttles(self):
+        if getattr(self, 'action', None) == 'create':
+            return [PublicWriteThrottle()]
+        return super().get_throttles()
+
+    def perform_create(self, serializer):
+        stars = serializer.validated_data.get('stars', 5)
+        if stars is None or int(stars) < 1 or int(stars) > 5:
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError({'stars': 'Stars must be between 1 and 5.'})
+        serializer.save(is_approved=False)
 
 
 # ==============================================================================
@@ -164,7 +176,18 @@ class LeadViewSet(FilterMixinNew, viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action == 'create':
             return [permissions.AllowAny()]
-        return [permissions.IsAuthenticated()]
+        return [IsPlatformOperator()]
+
+    def get_throttles(self):
+        if getattr(self, 'action', None) == 'create':
+            return [PublicWriteThrottle()]
+        return super().get_throttles()
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            from company.api.v1.serializers import PublicLeadSerializer
+            return PublicLeadSerializer
+        return self.serializer_class
 
     def perform_create(self, serializer):
         serializer.save()
@@ -174,9 +197,11 @@ class LeadViewSet(FilterMixinNew, viewsets.ModelViewSet):
 class PublicLeadCreateView(APIView):
     authentication_classes = []
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [PublicWriteThrottle]
 
     def post(self, request):
-        serializer = LeadSerializer(data=request.data)
+        from company.api.v1.serializers import PublicLeadSerializer
+        serializer = PublicLeadSerializer(data=request.data)
         if serializer.is_valid():
             lead = serializer.save()
             LeadHistory.objects.create(
@@ -189,7 +214,7 @@ class PublicLeadCreateView(APIView):
 
 # BackofficeLeadListView: View for super-admins to retrieve a list of all lead enquiries.
 class BackofficeLeadListView(APIView):
-    permission_classes = [IsSuperAdminUser]
+    permission_classes = [IsPlatformOperator]
 
     def get(self, request):
         leads = Lead.objects.all().order_by('-created_at')
@@ -199,7 +224,7 @@ class BackofficeLeadListView(APIView):
 
 # BackofficeLeadDetailView: View to retrieve, update, and log audit histories for detailed lead records.
 class BackofficeLeadDetailView(APIView):
-    permission_classes = [IsSuperAdminUser]
+    permission_classes = [IsPlatformOperator]
 
     def get(self, request, pk):
         try:

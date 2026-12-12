@@ -44,11 +44,12 @@ This is the backend service for the CubeLogs Workforce Platform, built with Pyth
    python manage.py migrate
    ```
 
-5. **Seed Default Data**:
-   Populates standard leave types, office locations, default schedules, settings, and creates a default Super Admin user (`admin@cubelogs.com` / `admin123`):
+5. **Create an operator account**:
+   There is no built-in default password. Create your own operator:
    ```bash
-   python manage.py seed
+   python manage.py createsuperuser
    ```
+   Demo data, when you need it, is loaded with `python manage.py seed_full_demo` (see that command's help). Do not reuse a shared password.
 
 6. **Create Custom Super Admin manually (Optional)**:
    If you want to create a custom Super Admin, run Django's native command:

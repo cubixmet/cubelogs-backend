@@ -431,6 +431,7 @@ REST_FRAMEWORK = {
         "uploads": "20/minute",
         "webhooks": "60/minute",
         "burst": "60/minute",
+        "public_write": "30/hour",
     },
 }
 
@@ -447,14 +448,31 @@ CSRF_COOKIE_SECURE = not is_dev       # True in production (HTTPS only)
 # ------------------------------------------------------------------------------
 # Configures JSON Web Token lifetime scopes, refresh limits, and algorithms.
 # ------------------------------------------------------------------------------
-_jwt_access_minutes = env.int('JWT_ACCESS_MINUTES', default=0)
+def _positive_int_env(name):
+    raw = os.environ.get(name, '').strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return None
+
+
+# ACCESS_TOKEN_LIFETIME is minutes (SimpleJWT's usual unit). JWT_ACCESS_MINUTES wins when set.
+# REFRESH_TOKEN_LIFETIME is days. JWT_REFRESH_DAYS wins when set.
+_jwt_access_minutes = _positive_int_env('JWT_ACCESS_MINUTES') or 0
+_access_alias_minutes = _positive_int_env('ACCESS_TOKEN_LIFETIME')
+_jwt_access_days = _positive_int_env('JWT_ACCESS_DAYS')
+if _jwt_access_minutes > 0:
+    _access_lifetime = timedelta(minutes=_jwt_access_minutes)
+elif _access_alias_minutes:
+    _access_lifetime = timedelta(minutes=_access_alias_minutes)
+elif _jwt_access_days:
+    _access_lifetime = timedelta(days=_jwt_access_days)
+else:
+    _access_lifetime = timedelta(days=7)
+
+_refresh_days = _positive_int_env('JWT_REFRESH_DAYS') or _positive_int_env('REFRESH_TOKEN_LIFETIME') or 60
 SIMPLE_JWT = {
-    'ACCESS_TOKEN_LIFETIME': (
-        timedelta(minutes=_jwt_access_minutes)
-        if _jwt_access_minutes > 0
-        else timedelta(days=env.int('JWT_ACCESS_DAYS', default=7))
-    ),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=env.int('JWT_REFRESH_DAYS', default=60)),
+    'ACCESS_TOKEN_LIFETIME': _access_lifetime,
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=_refresh_days),
     'ROTATE_REFRESH_TOKENS': env.bool('ROTATE_REFRESH_TOKENS', default=False),
     'BLACKLIST_AFTER_ROTATION': env.bool('BLACKLIST_AFTER_ROTATION', default=False),
     'UPDATE_LAST_LOGIN': False,

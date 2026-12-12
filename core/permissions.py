@@ -22,16 +22,47 @@ class HasRequiredPermission(permissions.BasePermission):
         return has_fine_grained_permission(user, required_permission)
 
 
+def is_platform_operator(user):
+    """
+    Platform operators sit outside every tenant.
+    A company admin (isSuperAdmin=True with an organization) is not a platform operator.
+    Django superusers are platform operators even if an organization is set.
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    if getattr(user, 'is_superuser', False):
+        return True
+    if getattr(user, 'organization_id', None) is not None:
+        return False
+    return bool(getattr(user, 'isSuperAdmin', False))
+
+
+class IsPlatformOperator(permissions.BasePermission):
+    """
+    Platform backoffice only. Tenant company admins are denied, including when isSuperAdmin is true.
+    Path-level backoffice flags still apply to non-root platform staff.
+    """
+    def has_permission(self, request, view):
+        if not is_platform_operator(request.user):
+            return False
+        if getattr(request.user, 'is_superuser', False):
+            return True
+        return IsSuperAdminUser().has_permission(request, view)
+
+
 class IsSuperAdminUser(permissions.BasePermission):
     """
-    Common permission class for SuperAdmin and Backoffice operators.
-    Applies shared permission verification rules for Subscribers and Company.
+    Tenant company admin OR platform operator.
+    Do not use this on unscoped platform resources (all companies, all payments, global CMS).
+    Those endpoints must use IsPlatformOperator.
     """
     def has_permission(self, request, view):
         if not (request.user and request.user.is_authenticated and getattr(request.user, 'isSuperAdmin', False)):
             return False
 
-        # Client superadmin — belongs to an organisation
+        # Client superadmin — belongs to an organisation.
+        # Allowed here so company admins can manage their own employees.
+        # Platform endpoints must not rely on this branch.
         if request.user.organization is not None:
             return True
 

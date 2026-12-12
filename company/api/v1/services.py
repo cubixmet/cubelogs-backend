@@ -499,7 +499,13 @@ class BillingService:
 class CRMService:
     @staticmethod
     def provision_tenant_workspace(lead):
-        email = lead.email
+        email = (lead.email or '').strip()
+        if not email:
+            return
+        # A public enquiry must never reset or move an account that already exists.
+        if Employee.objects.filter(email__iexact=email).exists():
+            logger.info("Skipped workspace provisioning for existing account %s", email)
+            return
         message = lead.message or ''
         
         employee_limit = 50

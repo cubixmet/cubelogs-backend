@@ -1216,7 +1216,7 @@ class AuditLogViewSet(TenantScopedViewSetMixin, viewsets.ReadOnlyModelViewSet):
 # PermissionsConfigView: View to retrieve system authorization flag configuration registry.
 # --------------------------------------------------------------------------------
 class PermissionsConfigView(APIView):
-    permission_classes = [permissions.AllowAny]
+    permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
         try:
