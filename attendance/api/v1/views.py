@@ -29,15 +29,17 @@ from django_filters.rest_framework import DjangoFilterBackend
 
 from django.db.models import Q
 from core.mixins import FilterMixinNew, TenantScopedViewSetMixin
+from core.tenant import TenantContext
 from core.permissions import HasRequiredPermission, ActionPermissionMixin, DRFCheckModePermission, DRFPlanPermissionRequired
 from attendance.permissions import IsLeaveOwnerOrManager
 from core.decorators import permission_required
 from core.module_registry.loader import load_modules
 from core.models import AuditLog, OrgSettings, Organization
-from users.models import Employee, PERMISSION_FLAGS, Template
+from users.models import Employee, PERMISSION_FLAGS, Template, OrganizationMembership
 from attendance.models import AttendanceLog, Leave, Schedule, OfficeLocation, Holiday, LeaveType, AttendancePolicy, AttendancePeriod, AttendancePeriodEmployeeSnapshot
 from subscribers.models import SubscriptionPackage, SubscriberAccount
 from attendance.services import (
+    calculate_haversine_distance,
     get_attendance_policy, save_attendance_policy,
     get_daily_attendance_summary, get_monthly_attendance_summary,
     is_date_locked, is_date_range_locked,
@@ -83,8 +85,9 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
         qs = super().get_queryset().filter(is_deleted=False)
         user = self.request.user
         if user.is_authenticated:
-            if user.organization:
-                qs = qs.filter(employee__organization=user.organization)
+            active_org = self.get_active_organization()
+            if active_org:
+                qs = qs.filter(employee__organization=active_org)
             from core.decorators import has_fine_grained_permission
             if not has_fine_grained_permission(user, ['attendance:admin', 'attendance:management_portal']):
                 qs = qs.filter(employee=user)
@@ -99,35 +102,47 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
 
     @action(detail=False, methods=['post'], url_path='clock-in')
     def clock_in(self, request):
-        employee_id = request.data.get('employeeId') or request.user.id
+        active_org = self.get_active_organization()
+        if not active_org:
+            return Response({'error': 'User does not belong to an active organization.'}, status=status.HTTP_403_FORBIDDEN)
+
+        raw_emp_id = request.data.get('employeeId') or request.user.id
+        try:
+            employee_id = int(raw_emp_id)
+        except (ValueError, TypeError):
+            return Response({'error': 'Invalid employee ID.'}, status=status.HTTP_400_BAD_REQUEST)
+
         # Prevent IDOR
-        if int(employee_id) != request.user.id:
+        if employee_id != request.user.id:
             from core.decorators import has_fine_grained_permission
             is_admin = has_fine_grained_permission(request.user, ['attendance:admin', 'attendance:management_portal'])
             if not is_admin:
                 return Response({'error': 'You do not have permission to clock in on behalf of other employees'}, status=status.HTTP_403_FORBIDDEN)
 
-        try:
-            employee = Employee.objects.get(id=employee_id)
-        except Employee.DoesNotExist:
+        employee = Employee.objects.filter(id=employee_id).first()
+        if not employee:
             return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        # Verify organization matches
-        if employee.organization != request.user.organization:
+        # Verify active organization membership/isolation
+        in_active_org = (
+            employee.organization_id == active_org.id
+            or OrganizationMembership.objects.filter(
+                user=employee,
+                organization=active_org,
+                is_active_in_org=True,
+                is_deleted=False
+            ).exists()
+        )
+        if not in_active_org:
             return Response({'error': 'Employee not found in your organization'}, status=status.HTTP_403_FORBIDDEN)
 
+        # Always use authoritative server time & local date (never trust client date)
+        now = timezone.now()
+        today = timezone.localdate()
+
         # Employment Eligibility Validation
-        today = timezone.now().date()
         if not employee.is_active or getattr(employee, 'employment_status', 'Active') == 'Deactivated':
             return Response({'error': 'Clock In is not available because your employee account is inactive.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        verification_data = request.data.get('verificationData') or {}
-        client_date_str = request.data.get('date') or (verification_data.get('client_date') if isinstance(verification_data, dict) else None)
-        if client_date_str:
-            try:
-                today = datetime_date.fromisoformat(str(client_date_str))
-            except Exception:
-                today = timezone.now().date()
 
         if employee.joining_date and today < employee.joining_date:
             return Response({'error': 'Clock In is not available before your joining date.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -135,13 +150,14 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
         if employee.last_working_date and today > employee.last_working_date:
             return Response({'error': 'Clock In is not available after your last working date.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        org = employee.organization
+        org = active_org
         if is_date_locked(org, today):
             return Response(
                 {'error': f'Attendance for {today.strftime("%B %Y")} is finalized and locked. Reopen the period to make changes.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        verification_data = request.data.get('verificationData') or {}
         coords = verification_data.get('coords', {}) if isinstance(verification_data, dict) else {}
         photo = verification_data.get('photo') if isinstance(verification_data, dict) else None
 
@@ -152,10 +168,33 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
             len(photo) >= 50
         )
 
-        locations = list(OfficeLocation.objects.filter(organization=org))
+        # Exclude soft-deleted office locations
+        locations = list(OfficeLocation.objects.filter(organization=org, is_deleted=False))
+
+        lat_val = None
+        lon_val = None
+        has_valid_coords = False
+        raw_lat = coords.get('lat') if isinstance(coords, dict) else None
+        raw_lon = coords.get('lon') if isinstance(coords, dict) else None
+        if raw_lat is not None and raw_lon is not None:
+            try:
+                parsed_lat = float(raw_lat)
+                parsed_lon = float(raw_lon)
+                if (
+                    not (parsed_lat == 0.0 and parsed_lon == 0.0)
+                    and -90.0 <= parsed_lat <= 90.0
+                    and -180.0 <= parsed_lon <= 180.0
+                ):
+                    lat_val = parsed_lat
+                    lon_val = parsed_lon
+                    has_valid_coords = True
+            except (ValueError, TypeError):
+                has_valid_coords = False
 
         verification_method = None
         is_geofence_verified = False
+        min_dist = float('inf')
+        nearest_loc = None
 
         if locations:
             # Validate office locations configuration
@@ -170,54 +209,28 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
                         status=status.HTTP_400_BAD_REQUEST
                     )
 
-            lat = coords.get('lat') if isinstance(coords, dict) else None
-            lon = coords.get('lon') if isinstance(coords, dict) else None
-
-            if lat is not None and lon is not None:
-                try:
-                    lat_val = float(lat)
-                    lon_val = float(lon)
-                    if -90.0 <= lat_val <= 90.0 and -180.0 <= lon_val <= 180.0:
-                        import math
-                        def calculate_haversine(lat1, lon1, lat2, lon2):
-                            R = 6371000.0  # Earth radius in meters
-                            dlat = math.radians(lat2 - lat1)
-                            dlon = math.radians(lon2 - lon1)
-                            a = math.sin(dlat / 2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2)**2
-                            c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-                            return R * c
-
-                        min_dist = float('inf')
-                        nearest_loc = None
-                        for loc in locations:
-                            dist = calculate_haversine(lat_val, lon_val, loc.lat, loc.lon)
-                            if dist < min_dist:
-                                min_dist = dist
-                                nearest_loc = loc
-                            if dist <= loc.radius:
-                                is_geofence_verified = True
-                                break
-
-                        if not is_geofence_verified and nearest_loc is not None and not has_valid_photo:
-                            dist_km = min_dist / 1000.0
-                            return Response(
-                                {'error': f"Outside office geofence. You are outside the allowed Clock In area for {nearest_loc.name} ({dist_km:.1f} km away). Verification photo is required."},
-                                status=status.HTTP_400_BAD_REQUEST
-                            )
-                except (ValueError, TypeError):
-                    is_geofence_verified = False
-        else:
-            # Organization has no OfficeLocation configured -> Direct/Remote clock-in with valid GPS coordinates is verified by location
-            lat = coords.get('lat') if isinstance(coords, dict) else None
-            lon = coords.get('lon') if isinstance(coords, dict) else None
-            if lat is not None and lon is not None:
-                try:
-                    lat_val = float(lat)
-                    lon_val = float(lon)
-                    if not (lat_val == 0.0 and lon_val == 0.0) and -90.0 <= lat_val <= 90.0 and -180.0 <= lon_val <= 180.0:
+            if has_valid_coords:
+                for loc in locations:
+                    dist = calculate_haversine_distance(lat_val, lon_val, loc.lat, loc.lon)
+                    if dist < min_dist:
+                        min_dist = dist
+                        nearest_loc = loc
+                    if dist <= loc.radius:
                         is_geofence_verified = True
-                except (ValueError, TypeError):
-                    is_geofence_verified = False
+
+                if not is_geofence_verified and nearest_loc is not None and not has_valid_photo:
+                    if min_dist >= 1000.0:
+                        dist_display = f"{min_dist / 1000.0:.1f} km from the office"
+                    else:
+                        dist_display = f"{round(min_dist)} m from the office"
+                    return Response(
+                        {'error': f"Outside office geofence. You are outside the allowed Clock In area for {nearest_loc.name} ({dist_display}). Verification photo is required."},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+        else:
+            # Organization has no active OfficeLocation configured -> valid GPS coordinates verify as Remote/Direct
+            if has_valid_coords:
+                is_geofence_verified = True
 
         # VERIFICATION SECURITY RULE: VALID LOCATION OR VALID CAMERA FALLBACK PHOTO
         if is_geofence_verified:
@@ -232,19 +245,41 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
 
         from django.db import transaction
         with transaction.atomic():
-            # Check if already clocked in today (and not clocked out)
-            active_log = AttendanceLog.objects.select_for_update().filter(employee=employee, date=today, clockOut__isnull=True).first()
+            # Check if already clocked in today (and not clocked out, excluding soft-deleted logs)
+            active_log = AttendanceLog.objects.select_for_update().filter(
+                employee=employee,
+                date=today,
+                clockOut__isnull=True,
+                is_deleted=False
+            ).first()
             if active_log:
                 return Response({'error': 'Already clocked in today'}, status=status.HTTP_400_BAD_REQUEST)
 
-            now = timezone.now()
             policy = get_attendance_policy(org, today) if org else None
             auto_approve = policy.auto_approve_attendance if policy else False
-
             initial_status = 'Approved' if auto_approve else 'Pending Approval'
 
-            log_coords = dict(coords) if isinstance(coords, dict) else {}
-            log_coords['verification_method'] = verification_method
+            # Never trust client distance or locationName: construct verificationLocation server-side only
+            log_coords = {
+                'verification_method': verification_method,
+            }
+            if has_valid_coords:
+                log_coords['lat'] = lat_val
+                log_coords['lon'] = lon_val
+            if locations:
+                if nearest_loc is not None and min_dist < float('inf'):
+                    log_coords['distance'] = round(min_dist, 1)
+                    log_coords['locationName'] = nearest_loc.name
+                else:
+                    log_coords['distance'] = 9999
+                    log_coords['locationName'] = 'Camera Fallback'
+            else:
+                if has_valid_coords and is_geofence_verified:
+                    log_coords['distance'] = 0
+                    log_coords['locationName'] = 'Remote/Direct'
+                else:
+                    log_coords['distance'] = 9999
+                    log_coords['locationName'] = 'Camera Fallback'
 
             log = AttendanceLog.objects.create(
                 employee=employee,
@@ -264,7 +299,7 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
                 employee=employee,
                 employeeName=f"{employee.first_name} {employee.last_name}".strip() or employee.email,
                 action="Clocked In",
-                details=f"Employee clocked in at {now.strftime('%H:%M:%S')}."
+                details=f"Employee clocked in at {timezone.localtime(now).strftime('%H:%M:%S')}."
             )
 
         serializer = self.get_serializer(log)
@@ -272,30 +307,54 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
 
     @action(detail=False, methods=['post'], url_path='clock-out')
     def clock_out(self, request):
-        employee_id = request.data.get('employeeId') or request.user.id
+        active_org = self.get_active_organization()
+        if not active_org:
+            return Response({'error': 'User does not belong to an active organization.'}, status=status.HTTP_403_FORBIDDEN)
+
+        raw_emp_id = request.data.get('employeeId') or request.user.id
+        try:
+            employee_id = int(raw_emp_id)
+        except (ValueError, TypeError):
+            return Response({'error': 'Invalid employee ID.'}, status=status.HTTP_400_BAD_REQUEST)
+
         # Prevent IDOR
-        if int(employee_id) != request.user.id:
+        if employee_id != request.user.id:
             from core.decorators import has_fine_grained_permission
             is_admin = has_fine_grained_permission(request.user, ['attendance:admin', 'attendance:management_portal'])
             if not is_admin:
                 return Response({'error': 'You do not have permission to clock out on behalf of other employees'}, status=status.HTTP_403_FORBIDDEN)
 
-        try:
-            employee = Employee.objects.get(id=employee_id)
-        except Employee.DoesNotExist:
+        employee = Employee.objects.filter(id=employee_id).first()
+        if not employee:
             return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        # Verify organization matches
-        if employee.organization != request.user.organization:
+        # Verify active organization matches
+        in_active_org = (
+            employee.organization_id == active_org.id
+            or OrganizationMembership.objects.filter(
+                user=employee,
+                organization=active_org,
+                is_active_in_org=True,
+                is_deleted=False
+            ).exists()
+        )
+        if not in_active_org:
             return Response({'error': 'Employee not found in your organization'}, status=status.HTTP_403_FORBIDDEN)
 
-        # Find active clock-in log (where clockOut is null)
-        log = AttendanceLog.objects.filter(employee=employee, clockOut__isnull=True).order_by('-date', '-id').first()
+        # Find active clock-in log (where clockOut is null and not soft-deleted)
+        log = AttendanceLog.objects.filter(
+            employee=employee,
+            clockOut__isnull=True,
+            is_deleted=False
+        ).order_by('-date', '-id').first()
         if not log:
             return Response({'error': 'No active clock-in session found'}, status=status.HTTP_400_BAD_REQUEST)
 
         now = timezone.now()
-        policy = AttendancePolicy.objects.filter(organization=employee.organization).order_by('-effective_from').first() or get_attendance_policy(employee.organization, log.date)
+        policy = AttendancePolicy.objects.filter(
+            organization=active_org,
+            is_deleted=False
+        ).order_by('-effective_from').first() or get_attendance_policy(active_org, log.date)
         min_session_minutes = policy.minimum_session_minutes if policy else 5
 
         # Check minimum session duration before clocking out
@@ -313,7 +372,7 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
 
                 # Log controlled audit event for rejected early attempt
                 AuditLog.objects.create(
-                    organization=employee.organization,
+                    organization=active_org,
                     employee=request.user,
                     employeeName=f"{request.user.first_name} {request.user.last_name}".strip() or request.user.email,
                     action="Clock-Out Attempt Rejected",
@@ -346,19 +405,18 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
         duration_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
         AuditLog.objects.create(
-            organization=employee.organization,
+            organization=active_org,
             employee=employee,
             employeeName=f"{employee.first_name} {employee.last_name}".strip() or employee.email,
             action="Clocked Out",
-            details=f"Employee clocked out at {now.strftime('%H:%M:%S')}. Duration: {duration_str}."
+            details=f"Employee clocked out at {timezone.localtime(now).strftime('%H:%M:%S')}. Duration: {duration_str}."
         )
 
         serializer = self.get_serializer(log)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def perform_create(self, serializer):
-        user = self.request.user
-        org = user.organization if user.is_authenticated else None
+        org = self.get_active_organization()
         target_date = serializer.validated_data.get('date')
         if is_date_locked(org, target_date):
             from rest_framework.exceptions import ValidationError
@@ -367,7 +425,7 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
 
     def perform_update(self, serializer):
         user = self.request.user
-        org = user.organization if user.is_authenticated else None
+        org = self.get_active_organization()
         orig_date = serializer.instance.date
         new_date = serializer.validated_data.get('date', orig_date)
         if is_date_locked(org, orig_date) or is_date_locked(org, new_date):
@@ -393,8 +451,7 @@ class AttendanceLogViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedVi
         )
 
     def perform_destroy(self, instance):
-        user = self.request.user
-        org = user.organization if user.is_authenticated else None
+        org = self.get_active_organization()
         if is_date_locked(org, instance.date):
             from rest_framework.exceptions import ValidationError
             raise ValidationError({'detail': f'Attendance for {instance.date.strftime("%B %Y")} is finalized and locked. Reopen the period to make changes.'})
@@ -413,15 +470,15 @@ class AttendanceApprovalView(APIView):
     ALLOWED_STATUSES = ['Approved', 'Late', 'Half Day', 'Absent', 'Pending Approval']
 
     def patch(self, request, pk):
-        active_org = getattr(request, 'active_organization', None)
+        active_org = getattr(request, 'active_organization', None) or TenantContext.get_active_organization(request)
         if not active_org:
             return Response({'error': 'Attendance log not found.'}, status=status.HTTP_404_NOT_FOUND)
         from django.db.models import Q
         try:
             log = AttendanceLog.objects.filter(
-                Q(pk=pk) & (
+                Q(pk=pk, is_deleted=False) & (
                     Q(employee__organization=active_org) |
-                    Q(employee__memberships__organization=active_org, employee__memberships__is_active_in_org=True)
+                    Q(employee__memberships__organization=active_org, employee__memberships__is_active_in_org=True, employee__memberships__is_deleted=False)
                 )
             ).distinct().get()
         except AttendanceLog.DoesNotExist:
@@ -466,6 +523,7 @@ class AttendanceApprovalView(APIView):
         log.save()
 
         AuditLog.objects.create(
+            organization=active_org,
             employee=request.user,
             employeeName=f"{request.user.first_name} {request.user.last_name}".strip() or request.user.email,
             action="Attendance Status Updated",
@@ -494,10 +552,10 @@ class HRAttendanceDashboardView(APIView):
             try:
                 today = datetime_date.fromisoformat(date_str)
             except ValueError:
-                today = timezone.now().date()
+                today = timezone.localdate()
         else:
-            today = timezone.now().date()
-        org = request.user.organization
+            today = timezone.localdate()
+        org = getattr(request, 'active_organization', None) or TenantContext.get_active_organization(request)
         if not org:
             return Response({'error': 'User does not belong to an organization.'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -901,8 +959,7 @@ class TemplateViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSet
         return super().get_permissions()
 
     def perform_create(self, serializer):
-        user = self.request.user
-        org = user.organization if (user.is_authenticated and hasattr(user, 'organization')) else None
+        org = self.get_active_organization()
         serializer.save(organization=org)
 
 
@@ -961,8 +1018,7 @@ class ScheduleViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSet
         return super().get_permissions()
 
     def perform_create(self, serializer):
-        user = self.request.user
-        org = getattr(user, 'organization', None) if user.is_authenticated else None
+        org = self.get_active_organization()
         serializer.save(organization=org)
 
 
@@ -993,7 +1049,7 @@ class AttendancePolicyViewSet(ActionPermissionMixin, FilterMixinNew, TenantScope
 
     @action(detail=False, methods=['get', 'post', 'put', 'patch'], url_path='current')
     def current_policy(self, request):
-        org = getattr(request.user, 'organization', None)
+        org = self.get_active_organization()
         if not org:
             return Response({'error': 'User does not belong to an organization.'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1006,7 +1062,10 @@ class AttendancePolicyViewSet(ActionPermissionMixin, FilterMixinNew, TenantScope
                 'is_new_version': created
             }, status=status.HTTP_200_OK)
 
-        policy = AttendancePolicy.objects.filter(organization=org).order_by('-effective_from').first() or get_attendance_policy(org)
+        policy = AttendancePolicy.objects.filter(
+            organization=org,
+            is_deleted=False
+        ).order_by('-effective_from').first() or get_attendance_policy(org)
         serializer = self.get_serializer(policy)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -1038,13 +1097,13 @@ class OrgSettingsViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
 
     def get_object(self):
         user = self.request.user
-        if user.is_authenticated and user.organization:
-            org = user.organization
-            if not org.settings:
+        active_org = getattr(self.request, 'active_organization', None) or TenantContext.get_active_organization(self.request)
+        if user.is_authenticated and active_org:
+            if not active_org.settings:
                 settings_obj = OrgSettings.objects.create()
-                org.settings = settings_obj
-                org.save()
-            return org.settings
+                active_org.settings = settings_obj
+                active_org.save()
+            return active_org.settings
         # Always return the single OrgSettings object (create if not exists)
         obj, created = OrgSettings.objects.get_or_create(id=1)
         return obj
@@ -1121,7 +1180,7 @@ class AuditLogViewSet(TenantScopedViewSetMixin, viewsets.ReadOnlyModelViewSet):
             search_q = self.request.query_params.get('search')
             module_param = self.request.query_params.get('module')
 
-            if org_id and user.organization is None:
+            if org_id and self.get_active_organization() is None:
                 qs = qs.filter(organization_id=org_id)
             if employee_id:
                 qs = qs.filter(employee_id=employee_id)
@@ -1200,8 +1259,9 @@ class LeaveTypeViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSe
     def get_queryset(self):
         qs = super().get_queryset()
         user = self.request.user
-        if user.is_authenticated and user.organization:
-            org_qs = qs.filter(organization=user.organization)
+        active_org = self.get_active_organization()
+        if user.is_authenticated and active_org:
+            org_qs = qs.filter(organization=active_org)
             if not org_qs.exists():
                 # Clone the global leave types for this organization
                 global_types = qs.filter(organization__isnull=True)
@@ -1217,18 +1277,18 @@ class LeaveTypeViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSe
                         maxCarryForward=gt.maxCarryForward,
                         status=gt.status,
                         minAdvanceDays=gt.minAdvanceDays,
-                        organization=user.organization
+                        organization=active_org
                     )
                     cloned_map[gt.id] = new_lt
 
                 # Update existing Leaves of this organization to point to the cloned LeaveTypes
-                leaves_to_update = Leave.objects.filter(employee__organization=user.organization)
+                leaves_to_update = Leave.objects.filter(employee__organization=active_org, is_deleted=False)
                 for leave in leaves_to_update:
                     if leave.leaveType_id in cloned_map:
                         leave.leaveType = cloned_map[leave.leaveType_id]
                         leave.save()
 
-                org_qs = qs.filter(organization=user.organization)
+                org_qs = qs.filter(organization=active_org)
             return org_qs.order_by('-id')
         return qs
 
@@ -1270,7 +1330,7 @@ class LeaveViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSetMix
 
     def perform_create(self, serializer):
         user = self.request.user
-        org = user.organization if user.is_authenticated else None
+        org = self.get_active_organization()
         start_date = serializer.validated_data.get('startDate')
         end_date = serializer.validated_data.get('endDate', start_date)
         if is_date_range_locked(org, start_date, end_date):
@@ -1279,6 +1339,7 @@ class LeaveViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSetMix
         leave = serializer.save()
         actor_name = f"{user.first_name} {user.last_name}".strip() or user.email
         AuditLog.objects.create(
+            organization=org,
             employee=user,
             employeeName=actor_name,
             action="Leave Applied",
@@ -1286,8 +1347,7 @@ class LeaveViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSetMix
         )
 
     def perform_update(self, serializer):
-        user = self.request.user
-        org = user.organization if user.is_authenticated else None
+        org = self.get_active_organization()
         orig_start = serializer.instance.startDate
         orig_end = serializer.instance.endDate
         new_start = serializer.validated_data.get('startDate', orig_start)
@@ -1298,8 +1358,7 @@ class LeaveViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSetMix
         super().perform_update(serializer)
 
     def perform_destroy(self, instance):
-        user = self.request.user
-        org = user.organization if user.is_authenticated else None
+        org = self.get_active_organization()
         if is_date_range_locked(org, instance.startDate, instance.endDate):
             from rest_framework.exceptions import ValidationError
             raise ValidationError({'detail': 'Leave cannot be deleted for a finalized attendance period.'})
@@ -1309,7 +1368,7 @@ class LeaveViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSetMix
     def update_status(self, request, pk=None):
         leave = self.get_object()
         user = self.request.user
-        org = user.organization if user.is_authenticated else None
+        org = self.get_active_organization()
         if is_date_range_locked(org, leave.startDate, leave.endDate):
             return Response({'error': 'Leave status cannot be modified for a finalized attendance period.'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1320,9 +1379,9 @@ class LeaveViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSetMix
         leave.save()
 
         # Log status update
-        user = self.request.user
         actor_name = f"{user.first_name} {user.last_name}".strip() or user.email
         AuditLog.objects.create(
+            organization=org,
             employee=user,
             employeeName=actor_name,
             action="Leave Status Updated",
@@ -1364,12 +1423,13 @@ class DailyAttendanceSummaryView(APIView):
         date_str = request.query_params.get('date')
         month_str = request.query_params.get('month')
 
-        if not user.organization:
+        active_org = getattr(request, 'active_organization', None) or TenantContext.get_active_organization(request)
+        if not active_org:
             return Response({'error': 'User does not belong to an organization.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Tenant-safe employee resolution
         if emp_id and str(emp_id) != str(user.id):
-            emp = Employee.objects.filter(id=emp_id, organization=user.organization, is_active=True).first()
+            emp = Employee.objects.filter(id=emp_id, organization=active_org, is_active=True).first()
             if not emp:
                 return Response({'error': 'Employee not found in your organization.'}, status=status.HTTP_404_NOT_FOUND)
         else:
@@ -1384,7 +1444,7 @@ class DailyAttendanceSummaryView(APIView):
                 return Response({'error': f'Invalid month format. Expected YYYY-MM.'}, status=status.HTTP_400_BAD_REQUEST)
 
         if not date_str:
-            target_date = timezone.now().date()
+            target_date = timezone.localdate()
         else:
             try:
                 target_date = datetime_date.fromisoformat(date_str)
@@ -1415,9 +1475,9 @@ class AttendancePeriodViewSet(ActionPermissionMixin, FilterMixinNew, TenantScope
 
     def get_queryset(self):
         qs = super().get_queryset().filter(is_deleted=False)
-        user = self.request.user
-        if user.is_authenticated and user.organization:
-            qs = qs.filter(organization=user.organization)
+        active_org = self.get_active_organization()
+        if self.request.user.is_authenticated and active_org:
+            qs = qs.filter(organization=active_org)
         return qs
 
     @action(detail=False, methods=['get'], url_path='summary')
@@ -1436,7 +1496,7 @@ class AttendancePeriodViewSet(ActionPermissionMixin, FilterMixinNew, TenantScope
         except ValueError:
             return Response({'error': 'Invalid year or month.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        org = request.user.organization
+        org = self.get_active_organization()
         period = AttendancePeriod.objects.filter(
             organization=org,
             year=year,
@@ -1490,7 +1550,7 @@ class AttendancePeriodViewSet(ActionPermissionMixin, FilterMixinNew, TenantScope
         year = serializer.validated_data['year']
         month = serializer.validated_data['month']
 
-        org = request.user.organization
+        org = self.get_active_organization()
         period = finalize_attendance_period(org, year, month, request.user)
         return Response(AttendancePeriodSerializer(period).data, status=status.HTTP_200_OK)
 
@@ -1520,7 +1580,7 @@ class AttendancePeriodViewSet(ActionPermissionMixin, FilterMixinNew, TenantScope
         except ValueError:
             return Response({'error': 'Invalid year or month.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        org = request.user.organization
+        org = self.get_active_organization()
         period = reopen_attendance_period(org, year, month, request.user, reason)
         return Response(AttendancePeriodSerializer(period).data, status=status.HTTP_200_OK)
 
@@ -1543,7 +1603,7 @@ class AttendancePeriodViewSet(ActionPermissionMixin, FilterMixinNew, TenantScope
         except ValueError:
             return Response({'error': 'Invalid year or month.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        org = request.user.organization
+        org = self.get_active_organization()
         period = AttendancePeriod.objects.filter(
             organization=org,
             year=year,
@@ -1620,11 +1680,11 @@ class AttendancePeriodViewSet(ActionPermissionMixin, FilterMixinNew, TenantScope
         """
         year = request.query_params.get('year')
         try:
-            year = int(year) if year else timezone.now().year
+            year = int(year) if year else timezone.localdate().year
         except ValueError:
-            year = timezone.now().year
+            year = timezone.localdate().year
 
-        org = request.user.organization
+        org = self.get_active_organization()
         if not org:
             return Response([], status=status.HTTP_200_OK)
 
@@ -1643,6 +1703,8 @@ class AttendancePeriodViewSet(ActionPermissionMixin, FilterMixinNew, TenantScope
         snaps = AttendancePeriodEmployeeSnapshot.objects.filter(
             attendance_period__organization=org,
             attendance_period__year=year,
+            attendance_period__is_deleted=False,
+            is_deleted=False,
             is_current=True
         ).select_related('attendance_period', 'employee')
 

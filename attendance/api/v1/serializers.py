@@ -29,9 +29,15 @@ class AttendanceLogSerializer(serializers.ModelSerializer):
 
     def get_minimum_session_minutes(self, obj):
         try:
-            org = obj.employee.organization if obj.employee else None
+            request = self.context.get('request')
+            org = getattr(request, 'active_organization', None) if request else None
+            if not org and obj.employee:
+                org = obj.employee.organization
             if org:
-                policy = AttendancePolicy.objects.filter(organization=org).order_by('-effective_from').first() or get_attendance_policy(org, obj.date)
+                policy = AttendancePolicy.objects.filter(
+                    organization=org,
+                    is_deleted=False
+                ).order_by('-effective_from').first() or get_attendance_policy(org, obj.date)
                 if policy and policy.minimum_session_minutes is not None:
                     return policy.minimum_session_minutes
         except Exception:
@@ -158,7 +164,10 @@ class OrgSettingsSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         if hasattr(instance, 'organization') and instance.organization:
             data['companyName'] = instance.organization.name
-            policy = AttendancePolicy.objects.filter(organization=instance.organization).order_by('-effective_from').first() or get_attendance_policy(instance.organization)
+            policy = AttendancePolicy.objects.filter(
+                organization=instance.organization,
+                is_deleted=False
+            ).order_by('-effective_from').first() or get_attendance_policy(instance.organization)
             if policy:
                 data['grace_period_minutes'] = policy.grace_period_minutes
                 data['half_day_threshold_minutes'] = policy.half_day_minimum_minutes
@@ -190,10 +199,11 @@ class OrgSettingsSerializer(serializers.ModelSerializer):
         org = getattr(instance, 'organization', None)
         if not org:
             request = self.context.get('request')
-            if request and request.user and getattr(request.user, 'organization', None):
-                org = request.user.organization
-                instance.organization = org
-                instance.save(update_fields=['organization'])
+            if request and request.user and getattr(request.user, 'is_authenticated', False):
+                org = getattr(request, 'active_organization', None) or getattr(request.user, 'organization', None)
+                if org:
+                    instance.organization = org
+                    instance.save(update_fields=['organization'])
 
         if org:
             # Check if any policy fields are being updated
@@ -219,7 +229,10 @@ class OrgSettingsSerializer(serializers.ModelSerializer):
 
             if policy_payload:
                 # Fill missing policy values from current active policy to avoid resetting them
-                current_policy = AttendancePolicy.objects.filter(organization=org).order_by('-effective_from').first() or get_attendance_policy(org)
+                current_policy = AttendancePolicy.objects.filter(
+                    organization=org,
+                    is_deleted=False
+                ).order_by('-effective_from').first() or get_attendance_policy(org)
                 if current_policy:
                     policy_payload.setdefault('grace_period_minutes', current_policy.grace_period_minutes)
                     policy_payload.setdefault('full_day_minimum_minutes', current_policy.full_day_minimum_minutes)

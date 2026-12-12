@@ -103,28 +103,25 @@ CSRF_TRUSTED_ORIGINS = env.list(
 
 if is_dev:
     dev_origins = [
-        "http://localhost:3000",
-        "http://localhost:3001",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:3001",
         "http://localhost:8000",
         "http://127.0.0.1:8000",
-        "http://192.168.220.36:3000",
-        "http://192.168.220.36:3001",
-        "http://192.168.220.42:3000",
-        "http://192.168.220.42:3001",
-        "http://192.168.220.44:3000",
-        "http://192.168.220.44:3001",
     ]
+    for port in ("3000", "3001", "3002", "3003", "3004"):
+        dev_origins.extend([
+            f"http://localhost:{port}",
+            f"http://127.0.0.1:{port}",
+            f"http://192.168.220.36:{port}",
+            f"http://192.168.220.42:{port}",
+            f"http://192.168.220.44:{port}",
+        ])
 
     import socket
     try:
         hostname = socket.gethostname()
         for ip in socket.gethostbyname_ex(hostname)[2]:
             if not ip.startswith("127."):
-                dev_origins.append(f"http://{ip}:3000")
-                dev_origins.append(f"http://{ip}:3001")
-                dev_origins.append(f"http://{ip}:8000")
+                for port in ("3000", "3001", "3002", "3003", "3004", "8000"):
+                    dev_origins.append(f"http://{ip}:{port}")
     except Exception:
         pass
 

@@ -4,6 +4,7 @@
 
 import logging
 import re
+import smtplib
 from celery import shared_task
 from django.conf import settings
 from django.core.mail import send_mail
@@ -146,6 +147,7 @@ def _execute_email_and_log(
 # --------------------------------------------------------------------------------
 @shared_task(
     autoretry_for=(Exception,),
+    dont_autoretry_for=(smtplib.SMTPAuthenticationError,),
     retry_backoff=True,
     retry_backoff_max=600,
     max_retries=3,
@@ -171,6 +173,7 @@ def send_email_task(recipient, subject, body, from_email=None, html_body=None):
 # --------------------------------------------------------------------------------
 @shared_task(
     autoretry_for=(Exception,),
+    dont_autoretry_for=(smtplib.SMTPAuthenticationError,),
     retry_backoff=True,
     retry_backoff_max=600,
     max_retries=3,
@@ -207,16 +210,18 @@ class EmailService:
             send_email_task.delay(recipient, subject, body, from_email, html_body)
         except Exception as e:
             logger.error('Failed to queue celery email task: %s', e)
-            # E-1 fix: sanitize body and error_message before persisting
-            from core.models import EmailLog
-            EmailLog.objects.create(
-                recipient=recipient,
-                subject=subject,
-                body=sanitize_email_log_content(body or html_body or ''),
-                from_email=from_email or getattr(settings, 'DEFAULT_FROM_EMAIL', None),
-                status='FAILED',
-                error_message=sanitize_email_log_content(f'Queue failure: {str(e)}'),
-            )
+            # In eager mode, _execute_email_and_log has already persisted the FAILED EmailLog.
+            if not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False):
+                # E-1 fix: sanitize body and error_message before persisting
+                from core.models import EmailLog
+                EmailLog.objects.create(
+                    recipient=recipient,
+                    subject=subject,
+                    body=sanitize_email_log_content(body or html_body or ''),
+                    from_email=from_email or getattr(settings, 'DEFAULT_FROM_EMAIL', None),
+                    status='FAILED',
+                    error_message=sanitize_email_log_content(f'Queue failure: {str(e)}'),
+                )
 
     @staticmethod
     def send_transactional_email(

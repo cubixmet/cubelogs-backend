@@ -420,13 +420,14 @@ class AttendanceEnginePhase2Tests(TestCase):
         self.assertEqual(res['attendance_unit'], 0.5)
 
     def test_06_and_07_late_with_grace_period_does_not_reduce_unit(self):
-        """6 & 7. Clock-in at 09:20 (grace is 15m) flags is_late=True, minutes_late=20, but unit remains 1.0."""
+        """6 & 7. Clock-in at 09:20 local time (grace is 15m) flags is_late=True, minutes_late=20, but unit remains 1.0."""
         d = date(2026, 8, 19)
+        local_tz = timezone.get_current_timezone()
         AttendanceLog.objects.create(
             employee=self.employee,
             date=d,
-            clockIn=datetime(2026, 8, 19, 9, 20, tzinfo=dt_tz.utc),
-            clockOut=datetime(2026, 8, 19, 18, 0, tzinfo=dt_tz.utc),  # 520 min
+            clockIn=timezone.make_aware(datetime(2026, 8, 19, 9, 20), local_tz),
+            clockOut=timezone.make_aware(datetime(2026, 8, 19, 18, 0), local_tz),  # 520 min
             status='Approved'
         )
         res = get_daily_attendance_summary(self.employee, d)
@@ -862,13 +863,14 @@ class AttendanceIntegrationPhase3Tests(TestCase):
             self.assertTrue(any(a['id'] == self.emp_3.id for a in res.data['absent']))
 
     def test_02_hr_dashboard_uses_centralized_late_flag(self):
-        """2. HR dashboard uses centralized Late flag: Clock-in at 09:30 with 15m grace is late by 30 min."""
-        today = timezone.now().date()
+        """2. HR dashboard uses centralized Late flag: Clock-in at 09:30 local time with 15m grace is late by 30 min."""
+        today = timezone.localdate()
+        local_now = timezone.localtime()
         AttendanceLog.objects.create(
             employee=self.emp_1,
             date=today,
-            clockIn=timezone.now().replace(hour=9, minute=30, second=0, microsecond=0),
-            clockOut=timezone.now().replace(hour=18, minute=0, second=0, microsecond=0),
+            clockIn=local_now.replace(hour=9, minute=30, second=0, microsecond=0),
+            clockOut=local_now.replace(hour=18, minute=0, second=0, microsecond=0),
             status='Approved'
         )
         res = self.admin_client.get('/api/attendance/hr-dashboard/')
@@ -1453,7 +1455,7 @@ class ClockInOutEnforcementTestCase(TestCase):
         self.assertIn("Verification photo is required", res.data['error'])
 
     def test_geofence_enforcement(self):
-        """Clock-in outside office radius is rejected when OfficeLocation exists."""
+        """Clock-in outside office radius without fallback photo is rejected when OfficeLocation exists."""
         OfficeLocation.objects.create(
             organization=self.org,
             name="Main HQ",
@@ -1462,18 +1464,18 @@ class ClockInOutEnforcementTestCase(TestCase):
             radius=100
         )
 
-        # 1. Outside radius (approx 10km away)
+        # 1. Outside radius without photo (approx 15km away) -> Rejected
         res_far = self.client.post('/api/attendance/clock-in/', {
             'employeeId': self.employee.id,
             'verificationData': {
-                'photo': self.photo_base64,
+                'photo': None,
                 'coords': {'lat': 25.3048, 'lon': 55.3708}
             }
         }, format='json')
         self.assertEqual(res_far.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("Outside office geofence", res_far.data['error'])
 
-        # 2. Inside radius
+        # 2. Inside radius -> Accepted
         res_near = self.client.post('/api/attendance/clock-in/', {
             'employeeId': self.employee.id,
             'verificationData': {
@@ -1484,7 +1486,7 @@ class ClockInOutEnforcementTestCase(TestCase):
         self.assertEqual(res_near.status_code, status.HTTP_201_CREATED)
 
     def test_friendly_geofence_error_formatting(self):
-        """Geofence error output uses user-friendly distance formatting (e.g. 10.0 km)."""
+        """Geofence error output uses user-friendly distance formatting (e.g. km from the office)."""
         OfficeLocation.objects.create(
             organization=self.org,
             name="Main HQ",
@@ -1496,7 +1498,7 @@ class ClockInOutEnforcementTestCase(TestCase):
         res = self.client.post('/api/attendance/clock-in/', {
             'employeeId': self.employee.id,
             'verificationData': {
-                'photo': self.photo_base64,
+                'photo': None,
                 'coords': {'lat': 25.3048, 'lon': 55.3708}
             }
         }, format='json')
@@ -1811,6 +1813,139 @@ class ClockInOutEnforcementTestCase(TestCase):
             expected_daily = get_daily_attendance_summary(self.employee, target_dt, policy=policy, schedule=schedule)
             actual_monthly = monthly_summaries[day - 1]
             self.assertEqual(actual_monthly, expected_daily)
+
+    def test_server_ignores_client_date_distance_and_location_name(self):
+        """Server ignores client-sent date, client_date, distance, and locationName."""
+        OfficeLocation.objects.create(
+            organization=self.org,
+            name="Server Verified HQ",
+            lat=25.2048,
+            lon=55.2708,
+            radius=200
+        )
+
+        # Client attempts to spoof date, distance=0, and locationName='Fake Spoofed Office'
+        res = self.client.post('/api/attendance/clock-in/', {
+            'employeeId': self.employee.id,
+            'date': '2020-01-01',
+            'verificationData': {
+                'client_date': '2020-01-01',
+                'photo': None,
+                'coords': {
+                    'lat': 25.2052,  # ~44m north of HQ (inside 200m fence)
+                    'lon': 55.2708,
+                    'distance': 0,
+                    'locationName': 'Fake Spoofed Office',
+                    'verification_method': 'FakeMethod'
+                }
+            }
+        }, format='json')
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        log = AttendanceLog.objects.get(id=res.data['id'])
+        self.assertEqual(log.date, timezone.localdate())
+        self.assertEqual(log.verificationLocation.get('locationName'), 'Server Verified HQ')
+        self.assertEqual(log.verificationLocation.get('verification_method'), 'Location')
+        self.assertGreater(log.verificationLocation.get('distance', 0), 30.0)
+        self.assertLess(log.verificationLocation.get('distance', 0), 60.0)
+
+    def test_soft_deleted_office_location_and_log_excluded(self):
+        """Soft-deleted OfficeLocation and soft-deleted AttendanceLog are ignored on clock-in/clock-out."""
+        OfficeLocation.objects.create(
+            organization=self.org,
+            name="Deleted HQ",
+            lat=25.2048,
+            lon=55.2708,
+            radius=100,
+            is_deleted=True
+        )
+        OfficeLocation.objects.create(
+            organization=self.org,
+            name="Active Branch",
+            lat=11.1143,
+            lon=76.2274,
+            radius=100,
+            is_deleted=False
+        )
+        # Soft-deleted open session must not block a fresh clock-in
+        AttendanceLog.objects.create(
+            employee=self.employee,
+            employeeName="John Doe",
+            date=timezone.localdate(),
+            clockIn=timezone.now() - timedelta(hours=1),
+            clockOut=None,
+            is_deleted=True
+        )
+
+        # Trying Deleted HQ coordinates without photo must be rejected against Active Branch
+        res_deleted_loc = self.client.post('/api/attendance/clock-in/', {
+            'employeeId': self.employee.id,
+            'verificationData': {
+                'photo': None,
+                'coords': {'lat': 25.2048, 'lon': 55.2708}
+            }
+        }, format='json')
+        self.assertEqual(res_deleted_loc.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('Active Branch', res_deleted_loc.data['error'])
+
+        # Clock-in at Active Branch succeeds despite soft-deleted open session
+        res_active = self.client.post('/api/attendance/clock-in/', {
+            'employeeId': self.employee.id,
+            'verificationData': {
+                'photo': None,
+                'coords': {'lat': 11.1143, 'lon': 76.2274}
+            }
+        }, format='json')
+        self.assertEqual(res_active.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_active.data['verificationLocation']['locationName'], 'Active Branch')
+
+    def test_punctuality_timezone_conversion(self):
+        """calculate_punctuality converts UTC timestamp to local timezone via timezone.localtime()."""
+        from attendance.services import calculate_punctuality
+        # 03:50 UTC == 09:20 IST (Asia/Kolkata +05:30) -> 20 minutes after 09:00 local shift start
+        utc_clock_in = datetime(2026, 8, 19, 3, 50, tzinfo=dt_tz.utc)
+        is_late, mins_late = calculate_punctuality(utc_clock_in, '09:00', 15, target_date=date(2026, 8, 19))
+        self.assertTrue(is_late)
+        self.assertEqual(mins_late, 20)
+
+    def test_active_organization_header_isolation_on_clock_in(self):
+        """Clock-in respects X-Organization-ID active_organization instead of legacy employee.organization."""
+        org_b = Organization.objects.create(name="Org B Switch", subdomain="org-b-switch")
+        OrganizationMembership.objects.create(user=self.employee, organization=org_b, is_active_in_org=True)
+        AttendancePolicy.objects.create(
+            organization=org_b,
+            effective_from=date(2026, 1, 1),
+            grace_period_minutes=15,
+            full_day_minimum_minutes=480,
+            half_day_minimum_minutes=240,
+            minimum_session_minutes=5,
+            auto_approve_attendance=False
+        )
+        OfficeLocation.objects.create(
+            organization=org_b,
+            name="Org B Office",
+            lat=12.9716,
+            lon=77.5946,
+            radius=150
+        )
+
+        # Employee switches context to org_b via X-Organization-ID and clocks in at Org B Office
+        res = self.client.post(
+            '/api/attendance/clock-in/',
+            {
+                'employeeId': self.employee.id,
+                'verificationData': {
+                    'photo': None,
+                    'coords': {'lat': 12.9716, 'lon': 77.5946}
+                }
+            },
+            format='json',
+            HTTP_X_ORGANIZATION_ID=str(org_b.id)
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data['verificationLocation']['locationName'], 'Org B Office')
+        # Org B has auto_approve_attendance=False (whereas Org A has True)
+        self.assertEqual(res.data['status'], 'Pending Approval')
 
 
 

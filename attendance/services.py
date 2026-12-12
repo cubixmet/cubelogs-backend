@@ -4,7 +4,8 @@
 
 # STANDARD LIBRARY
 import calendar
-from datetime import date as datetime_date, timedelta
+import math
+from datetime import date as datetime_date, datetime, time as datetime_time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 # DJANGO
@@ -101,24 +102,51 @@ def is_holiday_or_weekly_off(organization, target_date, policy=None, holiday_rec
     return is_weekly_off, False, None
 
 
-def calculate_punctuality(first_clock_in, shift_start_str, grace_period_minutes):
+def calculate_haversine_distance(lat1, lon1, lat2, lon2):
+    """
+    Calculates great-circle distance between two (lat, lon) points in meters.
+    """
+    earth_radius_m = 6371000.0
+    dlat = math.radians(float(lat2) - float(lat1))
+    dlon = math.radians(float(lon2) - float(lon1))
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(float(lat1)))
+        * math.cos(math.radians(float(lat2)))
+        * math.sin(dlon / 2) ** 2
+    )
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return earth_radius_m * c
+
+
+def calculate_punctuality(first_clock_in, shift_start_str, grace_period_minutes, target_date=None):
     """
     Calculates if the first clock-in of the day was late based on shift start + grace period.
+    Normalizes both first_clock_in and shift start time to the active timezone via timezone.localtime().
     Returns: (is_late: bool, minutes_late: int)
     """
     if not first_clock_in or not shift_start_str:
         return False, 0
 
     try:
-        shift_h, shift_m = map(int, shift_start_str.split(':'))
-        local_in = timezone.localtime(first_clock_in) if timezone.is_aware(first_clock_in) else first_clock_in
-        clock_in_minutes = local_in.hour * 60 + local_in.minute
-        shift_start_minutes = shift_h * 60 + shift_m
-        grace_limit_minutes = shift_start_minutes + grace_period_minutes
+        current_tz = timezone.get_current_timezone()
+        if timezone.is_aware(first_clock_in):
+            local_in = timezone.localtime(first_clock_in, current_tz)
+        else:
+            local_in = timezone.localtime(timezone.make_aware(first_clock_in, current_tz), current_tz)
 
-        if clock_in_minutes > grace_limit_minutes:
-            minutes_late = clock_in_minutes - shift_start_minutes
-            return True, minutes_late
+        shift_h, shift_m = map(int, str(shift_start_str).split(':'))
+        shift_date = target_date if target_date is not None else local_in.date()
+        naive_shift_start = datetime.combine(shift_date, datetime_time(hour=shift_h, minute=shift_m))
+        local_shift_start = timezone.localtime(timezone.make_aware(naive_shift_start, current_tz), current_tz)
+
+        grace_mins = int(grace_period_minutes or 0)
+        grace_limit = local_shift_start + timedelta(minutes=grace_mins)
+
+        local_in_minute = local_in.replace(second=0, microsecond=0)
+        if local_in_minute > grace_limit:
+            minutes_late = int((local_in_minute - local_shift_start).total_seconds() // 60)
+            return True, max(0, minutes_late)
         return False, 0
     except Exception:
         return False, 0
@@ -135,18 +163,20 @@ def get_attendance_policy(organization, date=None):
         return None
 
     if date is None:
-        date = timezone.now().date()
+        date = timezone.localdate()
     elif isinstance(date, str):
         date = datetime_date.fromisoformat(date)
 
     policy = AttendancePolicy.objects.filter(
         organization=organization,
-        effective_from__lte=date
+        effective_from__lte=date,
+        is_deleted=False
     ).order_by('-effective_from').first()
 
     if not policy:
         policy = AttendancePolicy.objects.filter(
-            organization=organization
+            organization=organization,
+            is_deleted=False
         ).order_by('effective_from').first()
 
     if not policy:
@@ -185,7 +215,7 @@ def save_attendance_policy(organization, policy_data, save_date=None):
         raise ValueError("Organization is required to save an AttendancePolicy.")
 
     if save_date is None:
-        save_date = timezone.now().date()
+        save_date = timezone.localdate()
 
     target_effective_date = save_date + timedelta(days=1)
 
@@ -256,7 +286,8 @@ def save_attendance_policy(organization, policy_data, save_date=None):
     # Ensure current active policy also reflects the updated minimum session duration so live operations work immediately
     current_active_policy = AttendancePolicy.objects.filter(
         organization=organization,
-        effective_from__lte=save_date
+        effective_from__lte=save_date,
+        is_deleted=False
     ).order_by('-effective_from').first()
     if current_active_policy and current_active_policy.id != policy.id:
         current_active_policy.minimum_session_minutes = min_session
@@ -459,7 +490,7 @@ def get_daily_attendance_summary(employee, target_date, policy=None, schedule=UN
     last_clock_out = last_clock_out_dt.isoformat() if last_clock_out_dt else None
 
     # 6. Punctuality (Late)
-    is_late, minutes_late = calculate_punctuality(first_clock_in_dt, shift_start, grace_period)
+    is_late, minutes_late = calculate_punctuality(first_clock_in_dt, shift_start, grace_period, target_date=target_date)
 
     # 7. Raw Attendance Threshold Calculation
     if worked_minutes >= full_day_min:
@@ -727,7 +758,7 @@ def validate_attendance_period(organization, year, month):
 
     _, num_days = calendar.monthrange(year, month)
     month_end_date = datetime_date(year, month, num_days)
-    today = datetime_date.today()
+    today = timezone.localdate()
 
     is_past_month = month_end_date < today
 
@@ -883,6 +914,7 @@ def finalize_attendance_period(organization, year, month, user):
             organization=organization,
             year=year,
             month=month,
+            is_deleted=False,
             defaults={'status': 'Draft', 'current_revision': 0}
         )
 
@@ -895,7 +927,8 @@ def finalize_attendance_period(organization, year, month, user):
 
         # Mark all prior snapshots for this period as not current
         AttendancePeriodEmployeeSnapshot.objects.filter(
-            attendance_period=period
+            attendance_period=period,
+            is_deleted=False
         ).update(is_current=False)
 
         # Create new snapshot records
@@ -1006,7 +1039,8 @@ def reopen_attendance_period(organization, year, month, user, reason):
                 organization=organization,
                 year=year,
                 month=month,
-                status='Finalized'
+                status='Finalized',
+                is_deleted=False
             ).exists()
             if finalized_payroll:
                 raise ValidationError({
