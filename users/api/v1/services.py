@@ -78,6 +78,58 @@ class UserService:
             return 'OTHER_ORG_ACTIVE', existing
 
     @staticmethod
+    def is_platform_account(employee):
+        """Operator accounts sit outside every company and are never managed by a company admin."""
+        return bool(employee.is_superuser or (employee.isSuperAdmin and employee.organization_id is None))
+
+    @staticmethod
+    def company_access_has_ended(user):
+        """
+        True for people whose every company has ended their membership.
+        Accounts with no membership rows (operators, older accounts) are not affected.
+        """
+        if user.is_superuser or not user.organization_id:
+            return False
+        states = list(user.memberships.values_list('is_active_in_org', 'is_deleted'))
+        return bool(states) and not any(active and not deleted for active, deleted in states)
+
+    @staticmethod
+    def belongs_to_other_company(employee, org):
+        """True when the account has, or ever had, a place in a company other than org."""
+        org_id = org.id if org else None
+        if employee.organization_id and employee.organization_id != org_id:
+            return True
+        return employee.memberships.exclude(organization_id=org_id).exists()
+
+    @staticmethod
+    def adopt_existing_account(employee, org):
+        """
+        Prepares an existing account for joining org. Never changes its password.
+        Someone still employed elsewhere keeps that company as their home and only gains a
+        membership (returns False). Someone who has left is moved to org (returns True).
+        The caller saves the employee.
+        """
+        home_is_elsewhere = bool(employee.organization_id and employee.organization_id != org.id)
+        if home_is_elsewhere and not employee.memberships.filter(organization_id=employee.organization_id).exists():
+            # Older accounts may have no membership row. Record it before anything moves.
+            UserService.sync_employee_shadow_membership(employee)
+
+        if employee.memberships.filter(is_active_in_org=True, is_deleted=False).exclude(organization=org).exists():
+            return False
+
+        if home_is_elsewhere:
+            # Admin rights and roles granted by the previous company do not carry over.
+            employee.isSuperAdmin = False
+            if employee.role and employee.role.organization_id not in (None, org.id):
+                employee.role = None
+                employee.role_name = 'Employee'
+        employee.organization = org
+        employee.employment_status = 'Active'
+        employee.last_working_date = None
+        employee.is_active = True
+        return True
+
+    @staticmethod
     def sync_employee_shadow_membership(employee):
         """
         Phase 2A Shadow Synchronization Helper:
@@ -134,6 +186,11 @@ class UserService:
         if active_membership is None:
             fake_req = type('Req', (), {'user': user, 'is_authenticated': True})()
             active_membership = TenantContext.get_active_membership(fake_req)
+            if active_membership is None and user.organization_id:
+                # Left their home company but still employed by another one.
+                active_membership = user.memberships.filter(
+                    is_active_in_org=True, is_deleted=False
+                ).select_related('organization', 'role').order_by('id').first()
 
         if active_membership:
             refresh['active_org_id'] = active_membership.organization_id

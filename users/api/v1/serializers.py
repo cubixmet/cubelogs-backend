@@ -253,6 +253,8 @@ class EmployeeSerializer(serializers.ModelSerializer):
                     except DjangoValidationError as exc:
                         raise serializers.ValidationError({'password': list(exc.messages)})
 
+                self._validate_shared_account_changes(attrs, request, request_user)
+
         # Classification & Tenant Security Checks on creation
         if not self.instance:
             email = attrs.get('email', '')
@@ -265,6 +267,8 @@ class EmployeeSerializer(serializers.ModelSerializer):
 
             from users.api.v1.services import UserService
             intent, existing = UserService.classify_employee_creation(email, target_org)
+            if existing and UserService.is_platform_account(existing):
+                raise serializers.ValidationError({"email": ["This email cannot be added as an employee."]})
 
             if intent == 'SAME_ORG_EXISTING':
                 raise serializers.ValidationError({"email": ["An employee with this email already exists in your organization. Please edit the existing employee instead."]})
@@ -273,6 +277,50 @@ class EmployeeSerializer(serializers.ModelSerializer):
                     raise serializers.ValidationError({"email": ["This email is currently associated with an active employee in another organization."]})
 
         return super().validate(attrs)
+
+    # Held separately for each company on OrganizationMembership, or ignored for shared accounts.
+    COMPANY_FIELDS = {
+        'designation', 'role', 'role_name', 'department', 'employee_code', 'employment_status',
+        'joining_date', 'last_working_date', 'organization',
+        'useDefaultPermissions', 'permissions', 'extra_permissions', 'denied_permissions',
+    }
+    SIGN_IN_FIELDS = {'email', 'username', 'password'}
+    PRIVATE_FIELDS = ('phone', 'bank_name', 'account_number', 'ifsc_code', 'account_holder_name', 'bank_branch', 'upi_id')
+
+    @staticmethod
+    def _active_org(request):
+        if not request:
+            return None
+        org = getattr(request, 'active_organization', None)
+        return org or getattr(getattr(request, 'user', None), 'organization', None)
+
+    def _validate_shared_account_changes(self, attrs, request, request_user):
+        """
+        A company admin may not take control of an account that other companies also use.
+        Otherwise adding someone's email to a new company would be enough to sign in as them.
+        """
+        from users.api.v1.services import UserService
+        org = self._active_org(request)
+        is_self = request_user.pk == self.instance.pk
+        if UserService.is_platform_account(self.instance):
+            raise serializers.ValidationError({'detail': 'This account cannot be managed by a company.'})
+        if not UserService.belongs_to_other_company(self.instance, org):
+            return
+
+        is_home = org is not None and self.instance.organization_id == org.id
+        for field, value in attrs.items():
+            if field in self.COMPANY_FIELDS or value in (None, ''):
+                continue
+            if field != 'password' and value == getattr(self.instance, field, None):
+                continue
+            if field in self.SIGN_IN_FIELDS:
+                allowed = is_self
+            elif field in ('isSuperAdmin', 'is_active'):
+                allowed = False
+            else:
+                allowed = is_home or is_self
+            if not allowed:
+                raise serializers.ValidationError({field: 'This person also has an account with another company. Only they can change this.'})
 
     class Meta:
         model = Employee
@@ -332,6 +380,15 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 if mem.role:
                     data['role'] = mem.role.id
                     data['role_name'] = mem.role.name
+
+        viewer = getattr(request, 'user', None) if request else None
+        if viewer is not None and target_org and instance.organization_id not in (None, target_org.id) and viewer.pk != instance.pk:
+            from core.permissions import is_platform_operator
+            if not is_platform_operator(viewer):
+                # Bank and contact details belong to the person's home company.
+                for field in self.PRIVATE_FIELDS:
+                    if field in data:
+                        data[field] = None
 
         if instance.useDefaultPermissions or not data.get('permissions'):
             data['permissions'] = data.get('effective_permissions') or []
@@ -517,36 +574,26 @@ class EmployeeSerializer(serializers.ModelSerializer):
                     is_active_in_org=True
                 )
 
-            # Update basic info if provided
-            if validated_data.get('first_name'):
-                existing.first_name = validated_data['first_name']
-            if validated_data.get('last_name'):
-                existing.last_name = validated_data['last_name']
-            if validated_data.get('phone'):
-                existing.phone = validated_data['phone']
-            if role_obj:
-                existing.role = role_obj
-                existing.role_name = role_obj.name
-            existing.organization = target_org
-            existing.employment_status = 'Active'
-            existing.is_active = True
+            # Profile, role and permission fields are shared by every company the person works for.
+            # Only update them when this company is now their only employer.
+            if UserService.adopt_existing_account(existing, target_org):
+                for field in ('first_name', 'last_name', 'phone', 'designation', 'department', 'employee_code', 'joining_date'):
+                    if validated_data.get(field):
+                        setattr(existing, field, validated_data[field])
+                if role_obj:
+                    existing.role = role_obj
+                    existing.role_name = role_obj.name
+                existing.save()
 
-            from core.utils import generate_secure_password
-            raw_password = generate_secure_password(12)
-            existing.set_password(raw_password)
-            existing._raw_password = raw_password
-            existing.save()
+                use_default = validated_data.get('useDefaultPermissions', self.initial_data.get('useDefaultPermissions', True))
+                perms_input = validated_data.get('permissions', self.initial_data.get('permissions', []))
+                self._sync_permission_overrides(existing, role_obj or existing.role, use_default, perms_input)
 
-            use_default = validated_data.get('useDefaultPermissions', self.initial_data.get('useDefaultPermissions', getattr(existing, 'useDefaultPermissions', True)))
-            perms_input = validated_data.get('permissions', self.initial_data.get('permissions', getattr(existing, 'permissions', [])))
-            effective_role = role_obj or existing.role
-            self._sync_permission_overrides(existing, effective_role, use_default, perms_input)
-
-            # Queue welcome email for existing user joining new/reactivated org with generated credentials
+            # Queue welcome email for existing user joining new/reactivated org. They keep their password.
             try:
                 from django.db import transaction
                 transaction.on_commit(
-                    lambda emp=existing, pwd=raw_password: UserService.send_welcome_email(emp, raw_password=pwd, synchronous=False)
+                    lambda emp=existing: UserService.send_welcome_email(emp, synchronous=False)
                 )
             except Exception as exc:
                 import logging
@@ -672,7 +719,16 @@ class EmployeeSerializer(serializers.ModelSerializer):
             validated_data['first_name'] = parts[0]
             validated_data['last_name'] = parts[1] if len(parts) > 1 else ''
 
-        employee = super().update(instance, validated_data)
+        # Outside the person's home company, only their membership is edited (below).
+        is_home = not target_org or instance.organization_id in (None, target_org.id)
+        if not is_home:
+            request_user = getattr(request, 'user', None)
+            from core.permissions import is_platform_operator
+            is_home = is_platform_operator(request_user)
+        if is_home:
+            employee = super().update(instance, validated_data)
+        else:
+            employee = instance
 
         if password:
             employee.set_password(password)
@@ -701,6 +757,9 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 if lwd_val is not None:
                     mem.last_working_date = lwd_val
                 mem.save()
+
+        if not is_home:
+            return employee
 
         use_default = validated_data.get('useDefaultPermissions', self.initial_data.get('useDefaultPermissions', getattr(employee, 'useDefaultPermissions', True)))
         perms_input = validated_data.get('permissions', self.initial_data.get('permissions', getattr(employee, 'permissions', [])))

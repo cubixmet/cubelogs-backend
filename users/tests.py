@@ -347,11 +347,11 @@ class JWTAuthLifecycleTestCase(APITestCase):
             self.assertEqual(emp.employment_status, "Active")
             self.assertTrue(emp.check_password("OriginalPassword123!"))
 
-            # Assert welcome.html email queued with "Welcome to CubeLogs!" subject
+            # Assert welcome.html email queued telling them to use their existing password
             self.assertEqual(mock_delay.call_count, 1)
             recipient_arg, subject_arg, html_arg = mock_delay.call_args[0]
             self.assertEqual(recipient_arg, "exited_user@example.com")
-            self.assertEqual(subject_arg, "Welcome to CubeLogs!")
+            self.assertEqual(subject_arg, "Welcome to CubeLogs - Access Your Dashboard")
             self.assertIn("Use your existing password", html_arg)
 
     def test_phase2a_organization_membership_schema_and_shadow_sync(self):
@@ -507,12 +507,20 @@ class JWTAuthLifecycleTestCase(APITestCase):
         self.assertEqual(req_user_a.active_organization.id, self.org.id)
         self.assertNotEqual(req_user_a.active_membership.organization_id, org_b.id)
 
-        # E. Missing Membership (Fail Closed)
+        # E. Missing Membership: older accounts without a row get one created
         user_no_mem = Employee.objects.create_user(email="no_mem@example.com", password="Password123!", organization=org_b)
         req_no_mem = factory.get("/api/v1/users/me/")
         req_no_mem.user = user_no_mem
         TenantContextMiddleware(lambda r: None)(req_no_mem)
-        self.assertIsNone(req_no_mem.active_membership)
+        self.assertEqual(req_no_mem.active_membership.organization_id, org_b.id)
+
+        # E2. A membership the company has ended is never revived
+        for ended in ({'is_active_in_org': False}, {'is_active_in_org': True, 'is_deleted': True}):
+            OrganizationMembership.objects.filter(user=user_no_mem).update(**ended)
+            req_ended = factory.get("/api/v1/users/me/")
+            req_ended.user = user_no_mem
+            self.assertIsNone(req_ended.active_membership)
+            self.assertIsNone(req_ended.active_organization)
 
         # F. Inactive Current Membership (Fail Closed)
         mem_b.is_active_in_org = False
@@ -659,7 +667,7 @@ class JWTAuthLifecycleTestCase(APITestCase):
 
             # Assert welcome email sent with "Use your existing password"
             self.assertEqual(mock_delay.call_count, 1)
-            self.assertEqual(mock_delay.call_args[0][1], "Welcome to CubeLogs!")
+            self.assertEqual(mock_delay.call_args[0][1], "Welcome to CubeLogs - Access Your Dashboard")
             self.assertIn("Use your existing password", mock_delay.call_args[0][2])
 
         # 3. Employee Directory Scoping & Projection
@@ -1279,7 +1287,8 @@ class AttendanceApprovalModuleGateRegressionTest(APITestCase):
         from attendance.models import AttendanceLog
         self.log = AttendanceLog.objects.create(
             employee=self.staff,
-            date=timezone.now().date(),
+            date=timezone.localdate(),
+            clockOut=timezone.now(),  # approval is refused while a shift is still open
             status="Pending Approval"
         )
 

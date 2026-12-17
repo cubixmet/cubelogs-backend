@@ -64,11 +64,33 @@ class TenantContext:
                 if header_org_id and getattr(user, 'isSuperAdmin', False) and getattr(user, 'organization', None) is None:
                     from core.models import Organization
                     request._cached_active_organization = Organization.objects.filter(id=header_org_id).first()
+                elif TenantContext._left_home_organization(user):
+                    request._cached_active_organization = None
                 else:
                     request._cached_active_organization = getattr(user, 'organization', None)
             else:
                 request._cached_active_organization = None
         return request._cached_active_organization
+
+    @staticmethod
+    def _left_home_organization(user):
+        """True when the user's own company has ended their membership."""
+        org_id = getattr(user, 'organization_id', None)
+        if not org_id:
+            return False
+        rows = list(user.memberships.filter(organization_id=org_id).values_list('is_active_in_org', 'is_deleted'))
+        return bool(rows) and not any(active and not deleted for active, deleted in rows)
+
+    @staticmethod
+    def _heal_missing_membership(user):
+        """
+        Creates the membership row for older accounts that never had one.
+        An existing inactive or removed row is a decision by the company and is never revived here.
+        """
+        if user.memberships.filter(organization_id=user.organization_id).exists():
+            return None
+        from users.api.v1.services import UserService
+        return UserService.sync_employee_shadow_membership(user)
 
     @staticmethod
     def get_active_role(request):
@@ -112,8 +134,9 @@ class TenantContext:
 
             # Fallback self-healing if user's legacy organization matches header
             if getattr(user, 'organization_id', None) == header_org_id:
-                from users.api.v1.services import UserService
-                return UserService.sync_employee_shadow_membership(user)
+                healed = TenantContext._heal_missing_membership(user)
+                if healed:
+                    return healed
 
             logger.warning(
                 "Tenant authorization failure: User %s passed X-Organization-ID %s without active membership.",
@@ -144,7 +167,8 @@ class TenantContext:
             membership = OrganizationMembership.objects.filter(
                 id=token_mem_id,
                 user=user,
-                is_active_in_org=True
+                is_active_in_org=True,
+                is_deleted=False
             ).select_related('organization', 'role').first()
             if token_org_id is not None and membership and membership.organization_id != token_org_id:
                 logger.warning(
@@ -157,7 +181,8 @@ class TenantContext:
             membership = OrganizationMembership.objects.filter(
                 organization_id=token_org_id,
                 user=user,
-                is_active_in_org=True
+                is_active_in_org=True,
+                is_deleted=False
             ).select_related('organization', 'role').first()
             return membership
 
@@ -168,13 +193,13 @@ class TenantContext:
         membership = OrganizationMembership.objects.filter(
             user=user,
             organization=current_org,
-            is_active_in_org=True
+            is_active_in_org=True,
+            is_deleted=False
         ).select_related('organization', 'role').first()
 
         if not membership:
             # Self-healing fallback for legacy users
-            from users.api.v1.services import UserService
-            membership = UserService.sync_employee_shadow_membership(user)
+            membership = TenantContext._heal_missing_membership(user)
 
         if not membership:
             logger.warning(

@@ -473,14 +473,11 @@ class AttendanceApprovalView(APIView):
         active_org = getattr(request, 'active_organization', None) or TenantContext.get_active_organization(request)
         if not active_org:
             return Response({'error': 'Attendance log not found.'}, status=status.HTTP_404_NOT_FOUND)
-        from django.db.models import Q
         try:
             log = AttendanceLog.objects.filter(
-                Q(pk=pk, is_deleted=False) & (
-                    Q(employee__organization=active_org) |
-                    Q(employee__memberships__organization=active_org, employee__memberships__is_active_in_org=True, employee__memberships__is_deleted=False)
-                )
-            ).distinct().get()
+                # Logs carry no company of their own, so only the employee's home company may decide on them.
+                pk=pk, is_deleted=False, employee__organization=active_org
+            ).get()
         except AttendanceLog.DoesNotExist:
             return Response({'error': 'Attendance log not found.'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1328,6 +1325,32 @@ class LeaveViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSetMix
 
 
 
+    def _validate_new_leave(self, data, org, start_date, end_date):
+        from rest_framework.exceptions import ValidationError, PermissionDenied
+        from core.decorators import has_fine_grained_permission
+        user = self.request.user
+        employee, leave_type = data['employee'], data['leaveType']
+
+        if employee != user:
+            if not has_fine_grained_permission(user, ['leaves:approve', 'leaves:manage']):
+                raise PermissionDenied('You can only apply for your own leave.')
+            if not org or employee.organization_id != org.id:
+                raise ValidationError({'detail': 'Employee not found in your organization.'})
+        if leave_type.organization_id and (not org or leave_type.organization_id != org.id):
+            raise ValidationError({'detail': 'Leave type not found in your organization.'})
+        if end_date < start_date:
+            raise ValidationError({'detail': 'End date cannot be before the start date.'})
+
+        # Two half days may share a date. Anything else on the same dates is a double booking.
+        booked = Leave.objects.filter(
+            employee=employee, is_deleted=False, status__in=['Pending', 'Approved'],
+            startDate__lte=end_date, endDate__gte=start_date,
+        )
+        is_half = 'half' in str(data.get('dayType', '')).lower()
+        half_days = sum(1 for leave in booked if 'half' in str(leave.dayType).lower())
+        if booked and not (is_half and half_days == len(booked) == 1):
+            raise ValidationError({'detail': 'Leave is already booked for some of these dates.'})
+
     def perform_create(self, serializer):
         user = self.request.user
         org = self.get_active_organization()
@@ -1336,7 +1359,13 @@ class LeaveViewSet(ActionPermissionMixin, FilterMixinNew, TenantScopedViewSetMix
         if is_date_range_locked(org, start_date, end_date):
             from rest_framework.exceptions import ValidationError
             raise ValidationError({'detail': 'Leave cannot be applied for a finalized attendance period.'})
-        leave = serializer.save()
+        self._validate_new_leave(serializer.validated_data, org, start_date, end_date)
+        from core.decorators import has_fine_grained_permission
+        if has_fine_grained_permission(user, ['leaves:approve', 'leaves:manage']):
+            leave = serializer.save()
+        else:
+            # Only an approver may decide on a request.
+            leave = serializer.save(status='Pending')
         actor_name = f"{user.first_name} {user.last_name}".strip() or user.email
         AuditLog.objects.create(
             organization=org,

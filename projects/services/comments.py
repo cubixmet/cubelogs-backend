@@ -80,6 +80,9 @@ def create_comment(user, comment_text, epic=None, story=None, task=None, subtask
     elif draft_token and user:
         has_attachments = ProjectAttachment.objects.filter(draft_token=draft_token, uploaded_by=user).exists()
 
+    if not clean_text and not has_attachments:
+        raise ValidationError("Message cannot be empty.")
+
     MAX_ATTACHMENTS_PER_COMMENT = 10
 
     # Resolve target comment organization for tenant-safe attachment linking

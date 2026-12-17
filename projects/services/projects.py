@@ -107,6 +107,8 @@ def create_project(company, name, description=None, project_type='Internal', pro
             expires_at=None
         )
 
-    reconcile_entity_rich_text_attachments(project, user=user)
+    # Without a description there are no references to check, and reconciling would delete the uploads.
+    if description:
+        reconcile_entity_rich_text_attachments(project, user=user)
 
     return project

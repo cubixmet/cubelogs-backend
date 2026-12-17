@@ -7,7 +7,8 @@ from datetime import date as datetime_date, datetime, time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import os
 
-from django.core.management.base import BaseCommand
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction, models
 from django.utils import timezone
 from django.core.files.base import ContentFile
@@ -63,7 +64,18 @@ from payroll.services import (
 # --------------------------------------------------------------------------------
 DEMO_MARKER = "[PROD-DEMO-DATA]"
 DEMO_EMAIL_DOMAIN = "demo.cubelogs.com"
-COMMON_PASSWORD = "CubeLogs@2026"
+DEV_PASSWORD = "CubeLogs@2026"  # Public in this repository: development only.
+
+
+def demo_password():
+    """Outside development the demo operator must not get a password anyone can read here."""
+    password = os.environ.get("DEMO_PASSWORD", "").strip()
+    if password:
+        return password
+    if settings.ENVIRONMENT != "development":
+        raise CommandError("Set DEMO_PASSWORD before seeding demo accounts outside development.")
+    return DEV_PASSWORD
+
 
 MONTH_1_YEAR = 2026
 MONTH_1_MONTH = 7   # July 2026 (Finalized & Paid)
@@ -509,6 +521,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING("[DRY RUN] Simulating seeding sequence without database commit..."))
             return
 
+        demo_password()  # Fail before writing anything.
         self.seed_full_demo(org)
 
     # ----------------------------------------------------------------------------
@@ -758,7 +771,7 @@ class Command(BaseCommand):
                         "isSuperAdmin": cfg.get("isSuperAdmin", False),
                     }
                 )
-                user.set_password(COMMON_PASSWORD)
+                user.set_password(demo_password())
                 user.organization = org
                 user.role = role
                 user.role_name = cfg["role_name"]
@@ -2640,7 +2653,7 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS("  CUBELOGS PRODUCTION DEMO DATASET SEEDED SUCCESSFULLY"))
         self.stdout.write("=" * 110)
         self.stdout.write(f"  Organization: {org.name} (ID: {org.id})")
-        self.stdout.write(f"  Common Login Password: {COMMON_PASSWORD}")
+        self.stdout.write(f"  Common Login Password: {demo_password()}")
         self.stdout.write(f"  Data Coverage: July 2026 -> September 2026 (Last 3 Months)")
         self.stdout.write("-" * 110)
         self.stdout.write(f"{'Code':<14} | {'Email':<34} | {'Name':<16} | {'Designation':<28} | {'Status':<10}")

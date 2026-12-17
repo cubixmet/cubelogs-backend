@@ -162,3 +162,141 @@ class ProductionHardeningTests(TestCase):
             'price': '1.00',
         }, format='json')
         self.assertEqual(response.status_code, 403)
+
+    def _add_to_company_a(self, email):
+        self.client.force_authenticate(user=self.admin_a)
+        return self.client.post('/api/v1/employees/', {
+            'email': email, 'first_name': 'Changed', 'last_name': 'Name', 'designation': 'Developer',
+        }, format='json')
+
+    def test_adding_someone_from_another_company_does_not_take_over_their_account(self):
+        self.admin_b.account_number = '123456789'
+        self.admin_b.save()
+        added = self._add_to_company_a(self.admin_b.email)
+        self.assertEqual(added.status_code, 201)
+        self.assertIsNone(added.data['account_number'])
+
+        url = f'/api/v1/employees/{self.admin_b.id}/'
+        for change in (
+            {'password': 'Attacker#98765'}, {'email': 'attacker@alpha.test'}, {'username': 'attacker'},
+            {'is_active': False}, {'account_number': '999'},
+        ):
+            self.assertEqual(self.client.patch(url, change, format='json').status_code, 400, change)
+
+        # Company A can still manage its own side of the relationship.
+        self.assertEqual(self.client.patch(url, {'designation': 'Lead'}, format='json').status_code, 200)
+        self.assertEqual(
+            OrganizationMembership.objects.get(user=self.admin_b, organization=self.org_a).designation, 'Lead')
+
+        self.admin_b.refresh_from_db()
+        self.assertTrue(self.admin_b.check_password('ValidPass123!'))
+        self.assertEqual(self.admin_b.email, 'admin-b@bravo.test')
+        self.assertEqual(self.admin_b.first_name, 'Bea')
+        self.assertEqual(self.admin_b.organization_id, self.org_b.id)
+        self.assertTrue(self.admin_b.isSuperAdmin)
+
+    def test_operator_account_cannot_be_added_to_a_company(self):
+        self.assertEqual(self._add_to_company_a(self.platform.email).status_code, 400)
+        self.platform.refresh_from_db()
+        self.assertIsNone(self.platform.organization_id)
+        self.assertTrue(self.platform.check_password('ValidPass123!'))
+
+    def test_bulk_upload_does_not_reset_existing_passwords(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from users.models import Role
+        Role.objects.create(name='Developer', slug='developer-x', organization=self.org_a)
+        rows = f'name,email,phone,designation\nX Y,{self.admin_b.email},,Developer\nX Y,{self.platform.email},,Developer\n'
+        self.client.force_authenticate(user=self.admin_a)
+        response = self.client.post('/api/v1/employees/bulk-upload/', {
+            'file': SimpleUploadedFile('staff.csv', rows.encode(), content_type='text/csv'),
+        }, format='multipart')
+        self.assertLess(response.status_code, 300, response.data)
+        self.assertTrue(OrganizationMembership.objects.filter(user=self.admin_b, organization=self.org_a).exists())
+        self.assertFalse(OrganizationMembership.objects.filter(user=self.platform).exists())
+        for user, name in ((self.admin_b, 'Bea'), (self.platform, self.platform.first_name)):
+            user.refresh_from_db()
+            self.assertTrue(user.check_password('ValidPass123!'))
+            self.assertEqual(user.first_name, name)
+
+    def test_former_employee_moves_without_old_admin_rights(self):
+        OrganizationMembership.objects.filter(user=self.admin_b).update(is_active_in_org=False)
+        self.assertEqual(self._add_to_company_a(self.admin_b.email).status_code, 201)
+        self.admin_b.refresh_from_db()
+        self.assertEqual(self.admin_b.organization_id, self.org_a.id)
+        self.assertFalse(self.admin_b.isSuperAdmin)
+        self.assertTrue(self.admin_b.check_password('ValidPass123!'))
+        # Their earlier company is still on record, so sign-in details stay theirs.
+        url = f'/api/v1/employees/{self.admin_b.id}/'
+        self.assertEqual(self.client.patch(url, {'password': 'Attacker#98765'}, format='json').status_code, 400)
+
+    def test_company_cannot_decide_on_attendance_from_another_company(self):
+        from django.utils import timezone
+        from attendance.models import AttendanceLog
+        self.settings_a.is_attendance_enabled = True
+        self.settings_a.save()
+        self._add_to_company_a(self.admin_b.email)
+        log = AttendanceLog.objects.create(
+            employee=self.admin_b, date=timezone.localdate(), clockOut=timezone.now(), status='Pending Approval')
+        response = self.client.patch(f'/api/attendance/approve/{log.id}/', {'status': 'Absent'}, format='json')
+        self.assertEqual(response.status_code, 404)
+
+    def test_person_who_left_home_company_signs_in_to_their_other_one(self):
+        from users.api.v1.services import UserService
+        self._add_to_company_a(self.admin_b.email)
+        OrganizationMembership.objects.filter(user=self.admin_b, organization=self.org_b).update(is_active_in_org=False)
+        self.admin_b.refresh_from_db()
+        self.assertEqual(UserService.get_tokens_for_user(self.admin_b)['active_org_id'], self.org_a.id)
+
+    def _staff(self, email, org):
+        user = Employee.objects.create_user(email=email, password='ValidPass123!', organization=org)
+        OrganizationMembership.objects.create(user=user, organization=org, is_active_in_org=True)
+        return user
+
+    def test_leave_requests_cannot_be_forged_or_double_booked(self):
+        from attendance.models import Leave, LeaveType
+        self.settings_a.is_attendance_enabled = True
+        self.settings_a.save()
+        staff, colleague = self._staff('staff@alpha.test', self.org_a), self._staff('mate@alpha.test', self.org_a)
+        kind = LeaveType.objects.create(name='Casual', organization=self.org_a)
+        foreign_kind = LeaveType.objects.create(name='Other', organization=self.org_b)
+        body = {
+            'employee': staff.id, 'employeeName': 'Staff', 'leaveType': kind.id, 'leaveTypeName': 'Casual',
+            'startDate': '2027-02-02', 'endDate': '2027-02-03', 'status': 'Approved',
+        }
+
+        def apply(**changes):
+            return self.client.post('/api/v1/leaves/', {**body, **changes}, format='json')
+
+        self.client.force_authenticate(user=staff)
+        first = apply()
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertEqual(Leave.objects.get(id=first.data['id']).status, 'Pending')
+        self.assertEqual(apply(startDate='2027-02-03').status_code, 400)
+        self.assertEqual(apply(employee=colleague.id).status_code, 403)
+        self.assertEqual(apply(leaveType=foreign_kind.id, startDate='2027-04-01', endDate='2027-04-01').status_code, 400)
+        self.assertEqual(apply(startDate='2027-03-05', endDate='2027-03-01').status_code, 400)
+        half = {'startDate': '2027-05-04', 'endDate': '2027-05-04', 'dayType': 'Half Day'}
+        self.assertEqual([apply(**half).status_code for _ in range(3)], [201, 201, 400])
+
+        self.client.force_authenticate(user=self.admin_a)
+        self.assertEqual(apply(employee=colleague.id).status_code, 201)
+        self.assertEqual(apply(employee=self.admin_b.id).status_code, 400)
+
+    def test_former_employee_loses_access_at_once(self):
+        staff = self._staff('leaver@alpha.test', self.org_a)
+        credentials = {'email': staff.email, 'password': 'ValidPass123!'}
+        access = self.client.post('/api/v1/auth/login/', credentials, format='json').data['access']
+        bearer = {'HTTP_AUTHORIZATION': f'Bearer {access}'}
+        self.assertEqual(self.client.get('/api/v1/auth/me/', **bearer).status_code, 200)
+        OrganizationMembership.objects.filter(user=staff).update(is_active_in_org=False)
+        self.assertEqual(self.client.get('/api/v1/auth/me/', **bearer).status_code, 401)
+        self.assertEqual(self.client.post('/api/v1/auth/login/', credentials, format='json').status_code, 403)
+
+    def test_final_salary_can_be_set_for_someone_who_left(self):
+        import datetime
+        from payroll.services import assign_or_revise_salary_structure
+        staff = self._staff('last-pay@alpha.test', self.org_a)
+        OrganizationMembership.objects.filter(user=staff).update(is_active_in_org=False)
+        self.assertIsNotNone(assign_or_revise_salary_structure(
+            employee=staff, organization=self.org_a, effective_from=datetime.date(2026, 1, 1),
+            created_by=self.admin_a, compensation_type='DAILY', daily_rate=Decimal('1000')))

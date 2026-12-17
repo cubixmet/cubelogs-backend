@@ -2,7 +2,7 @@
 #       Projects Tests - ChatConsumer Room Permissions
 # --------------------------------------------------------------------------------
 
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 from asgiref.sync import async_to_sync
 from core.models import Organization
 from users.models import Employee
@@ -73,3 +73,28 @@ class ChatConsumerPermissionsTestCase(TestCase):
         has_perm, proj_id = async_to_sync(consumer.check_room_permission)(self.unauthorized_user, 'story', str(self.story.id))
         self.assertFalse(has_perm)
         self.assertIsNone(proj_id)
+
+
+class ChatSocketSignInTestCase(TransactionTestCase):
+    def test_access_token_signs_in_and_a_bad_one_is_refused(self):
+        from channels.testing import WebsocketCommunicator
+        from rest_framework_simplejwt.tokens import AccessToken
+        from cubelogs.asgi import application
+        org = Organization.objects.create(name="Socket Org", subdomain="socket-org")
+        pm = Employee.objects.create_user(email="ws@test.com", password="password", organization=org)
+        outsider = Employee.objects.create_user(
+            email="ws2@test.com", password="password",
+            organization=Organization.objects.create(name="Else", subdomain="else-org"))
+        project = Project.objects.create(name="Socket", key="SK", company=org, project_manager=pm)
+        ProjectMember.objects.create(project=project, user=pm, is_active=True)
+
+        async def connects(token):
+            socket = WebsocketCommunicator(
+                application, f"/ws/chat/project/{project.id}/", subprotocols=["cubelogs.jwt", token])
+            connected, detail = await socket.connect()
+            await socket.disconnect()
+            return connected, detail
+
+        self.assertEqual(async_to_sync(connects)(str(AccessToken.for_user(pm))), (True, "cubelogs.jwt"))
+        self.assertFalse(async_to_sync(connects)(str(AccessToken.for_user(outsider)))[0])
+        self.assertFalse(async_to_sync(connects)("not-a-token")[0])

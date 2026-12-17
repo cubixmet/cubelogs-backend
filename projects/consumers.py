@@ -5,6 +5,7 @@
 import json
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
+from projects.middleware import JWT_SUBPROTOCOL
 from projects.selectors.projects import projects_for_user
 from projects.selectors.stories import stories_for_user
 from projects.selectors.tasks import tasks_for_user
@@ -65,7 +66,8 @@ class ChatConsumer(AsyncWebsocketConsumer):
             self.channel_name
         )
 
-        await self.accept()
+        offered = self.scope.get('subprotocols') or []
+        await self.accept(subprotocol=JWT_SUBPROTOCOL if JWT_SUBPROTOCOL in offered else None)
 
         # Send connection confirmation
         await self.send(text_data=json.dumps({

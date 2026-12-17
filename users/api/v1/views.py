@@ -238,6 +238,12 @@ class CustomTokenObtainPairView(APIView):
                 status=status.HTTP_401_UNAUTHORIZED
             )
 
+        if UserService.company_access_has_ended(user):
+            return Response(
+                {'error': 'Your access to this company has ended. Please contact your administrator.'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
         serializer = EmployeeSerializer(user)
         user_data = serializer.data
         user_data = _enrich_user_data(user_data, user.organization)
@@ -453,6 +459,12 @@ class MagicLoginView(APIView):
                     user=employee,
                     is_deleted=False
                 ).update(is_active_in_org=True)
+
+            if UserService.company_access_has_ended(employee):
+                return Response(
+                    {'error': 'Your access to this company has ended. Please contact your administrator.'},
+                    status=status.HTTP_403_FORBIDDEN
+                )
 
             serializer = EmployeeSerializer(employee)
             user_data = serializer.data
@@ -1007,6 +1019,10 @@ class EmployeeViewSet(ActionPermissionMixin, FilterMixinNew, viewsets.ModelViewS
             existing = Employee.objects.filter(email__iexact=email).first()
 
             try:
+                if existing and UserService.is_platform_account(existing):
+                    failed_rows.append({"row": row_num, "email": email, "reason": "This email cannot be added as an employee"})
+                    continue
+
                 if existing:
                     # Existing Global User -> Create or reactivate membership in target org
                     mem = OrganizationMembership.objects.filter(user=existing, organization=org).first()
@@ -1027,23 +1043,21 @@ class EmployeeViewSet(ActionPermissionMixin, FilterMixinNew, viewsets.ModelViewS
                             is_active_in_org=True
                         )
 
-                    # Update basic details if present
-                    existing.first_name = first_name
-                    existing.last_name = last_name
-                    if phone and phone != 'nan':
-                        existing.phone = phone
-                    from core.utils import generate_secure_password
-                    raw_password = generate_secure_password(12)
-                    existing.set_password(raw_password)
-                    existing._raw_password = raw_password
-                    existing.is_active = True
-                    existing.save()
+                    # Shared profile fields only change when this is now their only employer.
+                    if UserService.adopt_existing_account(existing, org):
+                        existing.first_name = first_name
+                        existing.last_name = last_name
+                        if phone and phone != 'nan':
+                            existing.phone = phone
+                        if designations and designations != 'nan':
+                            existing.designation = designations
+                        existing.save()
 
                     # Queue welcome email for existing user joining org
                     try:
                         from django.db import transaction
                         transaction.on_commit(
-                            lambda emp=existing, pwd=raw_password: UserService.send_welcome_email(emp, raw_password=pwd, synchronous=False)
+                            lambda emp=existing: UserService.send_welcome_email(emp, synchronous=False)
                         )
                     except Exception as exc:
                         import logging

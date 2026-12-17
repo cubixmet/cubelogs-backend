@@ -142,11 +142,11 @@ def assign_or_revise_salary_structure(employee, organization, effective_from, co
     if effective_from.day != 1:
         raise ValidationError({"effective_from": "Salary effective date must be the first day of a month."})
 
+    # People who left mid-period still need a salary for their final payroll, so a former
+    # membership of this organization is enough.
     has_membership = OrganizationMembership.objects.filter(
         user=employee,
         organization=organization,
-        is_active_in_org=True,
-        is_deleted=False
     ).exists()
     if not has_membership:
         if OrganizationMembership.objects.filter(user=employee).exists() or getattr(employee, 'organization', None) != organization:
